@@ -2,6 +2,7 @@
 # 맥을 켜거나 재부팅해도 서버가 자동으로 켜지게 등록합니다. (한 번만 실행)
 # 끄려면: launchctl bootout gui/$(id -u)/com.slacktag.server
 cd "$(dirname "$0")" || exit 1
+export PATH="$HOME/.local/node/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 DIR="$(pwd)"
 NODE="$(command -v node)"
 if [ -z "$NODE" ]; then echo "Node.js를 먼저 설치하세요 (https://nodejs.org LTS)"; exit 1; fi
