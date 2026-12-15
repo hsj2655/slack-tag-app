@@ -411,6 +411,20 @@ function publishHome(delay = 500) {
 }
 app.event('app_home_opened', async ({ event }) => { if (event.tab === 'home' && event.user === me.id) publishHome(0); });
 
+// ================= 본인 잠금 =================
+// 버튼·메뉴·입력창·이벤트는 나(토큰 주인)와 우리 워크스페이스에서 온 것만 처리합니다.
+app.use(async ({ body, ack, next }) => {
+  const b = body || {};
+  const uid = (b.user && b.user.id) || (b.event && b.event.user) || b.user_id || '';
+  const team = (b.team && b.team.id) || b.team_id || (b.user && b.user.team_id) || '';
+  if (!me || uid !== me.id || (team && me.team && team !== me.team)) {
+    log('⚠️ 다른 사용자의 요청을 무시했습니다:', uid || '(알 수 없음)', team || '');
+    if (typeof ack === 'function') await ack().catch(() => {});
+    return;
+  }
+  await next();
+});
+
 // ================= 처리 =================
 const HOW_LABEL = { confirm: '✅ 컨펌 완료', read: '👀 읽음 표시 완료', pass: '패스', emoji: '✅ 처리 완료' };
 async function doAction(how, key, notifyCh, notifyTs) {
@@ -633,7 +647,7 @@ async function poll() {
 // ================= 시작 =================
 async function main() {
   const a = await user.auth.test();
-  me = { id: a.user_id };
+  me = { id: a.user_id, team: a.team_id };
   const b = await app.client.auth.test();
   botUserId = b.user_id;
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
@@ -643,4 +657,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
+module.exports = { _test: { app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
