@@ -114,6 +114,7 @@
     <input id="sAuto" type="number" min="0" max="120" inputmode="numeric">
     <label><input id="sNotify" type="checkbox" style="width:auto"> 새 요청이 오면 알림 띄우기 (앱이 열려 있을 때)</label>
     <div class="row">
+      <button id="sFull" style="margin-right:auto">전체 다시 불러오기</button>
       <button id="sCancel">닫기</button>
       <button class="primary" id="sSave">저장하고 불러오기</button>
     </div>
@@ -313,7 +314,7 @@ function isCC(text) {
 }
 
 // ================= 불러오기 =================
-async function refresh() {
+async function refresh(full = false) {
   if (!cfg.token) { openSettings(); return; }
   if (loading) return;
   loading = true;
@@ -324,28 +325,37 @@ async function refresh() {
 
     try { await pullSync(); syncOk = true; } catch (e) { syncOk = false; console.warn('동기화 불러오기 실패', e); }
 
-    const d = new Date(Date.now() - (cfg.days + 1) * 86400000);
+    // 첫 수집 이후에는 마지막으로 받은 메시지 이후의 새 메시지만 가져옴 (검색 반영 지연 대비 10분 겹침)
+    const lastTs = full ? 0 : LS.get('lastTs', 0);
+    const stopTs = lastTs ? lastTs - 600 : 0;
+    let maxTs = lastTs;
+    const d = lastTs ? new Date((lastTs - 86400) * 1000) : new Date(Date.now() - (cfg.days + 1) * 86400000);
     const after = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     const queries = ['<@' + me.id + '> after:' + after];
     groupIds().forEach(g => queries.push('<!subteam^' + g + '> after:' + after));
 
     const seen = new Set(), fresh = [];
     for (const q of queries) {
-      for (let page = 1; page <= 5; page++) {
+      let reached = false;
+      for (let page = 1; page <= 5 && !reached; page++) {
         const j = await slack('search.messages', { query: q, count: 100, page, sort: 'timestamp', sort_dir: 'desc' });
         const m = j.messages || {};
         for (const x of (m.matches || [])) {
           if (!x.channel || !x.ts) continue;
+          if (stopTs && parseFloat(x.ts) < stopTs) { reached = true; break; }
+          maxTs = Math.max(maxTs, parseFloat(x.ts));
           const key = x.channel.id + ':' + x.ts;
           if (seen.has(key) || x.user === me.id) continue;
           seen.add(key);
           if (isPass(key)) continue;
+          if (items[key] && lastTs) continue; // 이미 받은 메시지는 다시 읽지 않음
           if (!items[key]) fresh.push(key);
           items[key] = { key, channel: x.channel.id, channelName: x.channel.name || '', isIm: !!x.channel.is_im, ts: x.ts, user: x.user || '', username: x.username || '', text: x.text || '', permalink: x.permalink || '' };
         }
         if (!m.paging || page >= m.paging.pages) break;
       }
     }
+    LS.set('lastTs', maxTs);
     // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
     for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, text: '', ...v };
     for (const k of Object.keys(items)) if (isPass(k)) delete items[k];
@@ -573,6 +583,7 @@ $('#btnSettings').onclick = openSettings;
 $('#sCancel').onclick = () => $('#settings').classList.remove('show');
 $('#sSave').onclick = async () => {
   const newToken = $('#sToken').value.trim();
+  const scopeChanged = newToken !== cfg.token || String(cfg.days) !== $('#sDays').value.trim() || cfg.groups !== $('#sGroups').value.trim();
   if (newToken !== cfg.token) { syncMsg = null; LS.set('syncMsg', null); }
   cfg.token = newToken;
   cfg.emoji = $('#sEmoji').value.trim().replace(/^:|:$/g, '');
@@ -584,9 +595,11 @@ $('#sSave').onclick = async () => {
   if (cfg.notify && 'Notification' in window && Notification.permission === 'default') { try { await Notification.requestPermission(); } catch {} }
   LS.set('cfg', cfg);
   $('#settings').classList.remove('show');
-  setupAuto(); refresh();
+  if (scopeChanged) LS.set('lastTs', 0);
+  setupAuto(); refresh(scopeChanged);
 };
-$('#btnRefresh').onclick = refresh;
+$('#btnRefresh').onclick = () => refresh();
+$('#sFull').onclick = () => { $('#settings').classList.remove('show'); LS.set('lastTs', 0); refresh(true); };
 function setupAuto() {
   clearInterval(autoTimer);
   if (cfg.auto > 0) autoTimer = setInterval(() => { if (!document.hidden || cfg.notify) refresh(); }, cfg.auto * 60000);
