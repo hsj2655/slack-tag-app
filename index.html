@@ -32,7 +32,10 @@
   .badge { display:inline-block; min-width:20px; padding:1px 6px; border-radius:10px; background:#9ca3af33; font-size:12px; margin-left:4px; text-align:center; }
   nav button.active .badge { background:var(--accent); color:#fff; }
   main { max-width:960px; margin:0 auto; padding:12px 12px calc(60px + env(safe-area-inset-bottom)); }
-  .toolbar input { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:16px; background:var(--card); color:var(--text); margin-bottom:10px; }
+  .toolbar { display:flex; gap:8px; margin-bottom:10px; }
+  .toolbar button { flex:none; border:1px solid var(--accent); background:var(--accent); color:#fff; border-radius:8px; padding:0 14px; font-size:14px; cursor:pointer; min-height:44px; }
+  .box select { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:16px; background:var(--bg); color:var(--text); }
+  .toolbar input { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:16px; background:var(--card); color:var(--text); }
   .item { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:10px; }
   .meta { display:flex; gap:6px 8px; align-items:center; color:var(--sub); font-size:12px; margin-bottom:6px; flex-wrap:wrap; }
   .meta b { color:var(--text); font-size:14px; }
@@ -91,7 +94,7 @@
   </nav>
 </div>
 <main>
-  <div class="toolbar"><input id="filter" placeholder="내용, 채널, 보낸 사람으로 찾기"></div>
+  <div class="toolbar"><input id="filter" placeholder="내용, 채널, 보낸 사람으로 찾기"><button id="btnAdd">+ 링크로 추가</button></div>
   <div id="projbar" style="display:none"></div>
   <div id="list"></div>
 </main>
@@ -117,6 +120,21 @@
       <button id="sFull" style="margin-right:auto">전체 다시 불러오기</button>
       <button id="sCancel">닫기</button>
       <button class="primary" id="sSave">저장하고 불러오기</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="addModal">
+  <div class="box">
+    <h2>슬랙 링크로 추가</h2>
+    <label for="addLink">메시지 링크</label>
+    <input id="addLink" placeholder="https://….slack.com/archives/C…/p…" autocomplete="off">
+    <div class="hint">슬랙에서 메시지 ⋮ 메뉴 → 링크 복사 후 붙여넣으세요. 스레드 댓글도 됩니다.</div>
+    <label for="addWhere">넣을 곳</label>
+    <select id="addWhere"></select>
+    <div class="row">
+      <button id="addNo">취소</button>
+      <button class="primary" id="addYes">추가</button>
     </div>
   </div>
 </div>
@@ -266,11 +284,12 @@ function compactSync() {
   for (const [k, v] of Object.entries(sync.proj)) if (!v.p && v.at < cut) delete sync.proj[k];
   for (const [id, v] of Object.entries(sync.projects)) if (v.del && v.at < cut) delete sync.projects[id];
   // 할 일·프로젝트 항목은 다른 기기에서도 보이도록 요약을 같이 보관
-  for (const k of Object.keys(sync.keep)) if (!projOf(k) && !(st(k) && st(k).s === 'todo')) delete sync.keep[k];
+  const keepIt = k => projOf(k) || (st(k) && st(k).s === 'todo') || (items[k] && items[k].manual && !(st(k) && st(k).s === 'done'));
+  for (const k of Object.keys(sync.keep)) if (!keepIt(k)) delete sync.keep[k];
   for (const k of Object.keys(items)) {
-    if (projOf(k) || (st(k) && st(k).s === 'todo')) {
+    if (keepIt(k)) {
       const it = items[k];
-      sync.keep[k] = { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, permalink: it.permalink, cc: it.cc, at: sync.keep[k] ? sync.keep[k].at : Date.now() };
+      sync.keep[k] = { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, permalink: it.permalink, cc: it.cc, manual: !!it.manual, at: sync.keep[k] ? sync.keep[k].at : Date.now() };
     }
   }
 }
@@ -359,6 +378,10 @@ async function refresh(full = false) {
     // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
     for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, text: '', ...v };
     for (const k of Object.keys(items)) if (isPass(k)) delete items[k];
+    // 내용 없이 동기화된 항목(다른 기기에서 추가한 할 일·프로젝트·링크)은 슬랙에서 내용을 다시 불러옴
+    for (const k of Object.keys(items).filter(k => !items[k].text && !(st(k) && st(k).s === 'done')).slice(0, 30)) {
+      try { const m = await fetchMessage(items[k].channel, items[k].ts); items[k].text = m.text || ''; if (!items[k].user) items[k].user = m.user || ''; } catch {}
+    }
     for (const k of Object.keys(items)) items[k].cc = isCC(items[k].text);
 
     // 슬랙에서 이미 리액션 단 건은 자동 처리완료
@@ -377,7 +400,7 @@ async function refresh(full = false) {
     for (const u of uids) if (!userCache[u]) await userName(u);
 
     const cutoff = Date.now() / 1000 - Math.max(cfg.days, 30) * 86400;
-    for (const k of Object.keys(items)) if (parseFloat(items[k].ts) < cutoff && (!st(k) || st(k).s === 'done') && !projOf(k)) delete items[k];
+    for (const k of Object.keys(items)) if (parseFloat(items[k].ts) < cutoff && (!st(k) || st(k).s === 'done') && !projOf(k) && !(items[k].manual && !st(k))) delete items[k];
 
     saveLocal();
     notifyNew(fresh.filter(k => items[k] && !items[k].cc && !st(k)));
@@ -572,6 +595,56 @@ $('#tabs').addEventListener('click', e => {
   window.scrollTo(0, 0); render();
 });
 $('#filter').addEventListener('input', render);
+
+// ================= 슬랙 링크로 추가 =================
+async function fetchMessage(channel, ts) {
+  // reactions.get 은 리액션이 없어도 메시지 본문을 돌려줌 (추가 권한 없이 사용)
+  const j = await slack('reactions.get', { channel, timestamp: ts, full: true });
+  return j.message || {};
+}
+function parseLink(url) {
+  const m = String(url).match(/\/archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/);
+  if (!m) return null;
+  return { channel: m[1], ts: m[2] + '.' + m[3] };
+}
+$('#btnAdd').onclick = () => {
+  if (!cfg.token || !me) { openSettings(); return; }
+  const projects = projList();
+  $('#addWhere').innerHTML = '<option value="todo">할 일</option><option value="inbox">요청 목록</option>' +
+    projects.map(p => '<option value="p:' + esc(p.id) + '">📁 ' + esc(p.name) + ' (프로젝트)</option>').join('');
+  if (tab === 'proj' && curProj) $('#addWhere').value = 'p:' + curProj;
+  else if (tab === 'direct' || tab === 'cc') $('#addWhere').value = 'inbox';
+  $('#addLink').value = '';
+  $('#addModal').classList.add('show'); setTimeout(() => $('#addLink').focus(), 50);
+};
+$('#addNo').onclick = () => $('#addModal').classList.remove('show');
+$('#addLink').onkeydown = e => { if (e.key === 'Enter') $('#addYes').click(); };
+$('#addYes').onclick = async () => {
+  const link = $('#addLink').value.trim();
+  const ref = parseLink(link);
+  if (!ref) { toast('슬랙 메시지 링크가 아닙니다. 메시지 ⋮ → 링크 복사로 받은 주소를 넣어주세요.', 5000); return; }
+  const btn = $('#addYes'); btn.disabled = true;
+  try {
+    const msg = await fetchMessage(ref.channel, ref.ts);
+    const key = ref.channel + ':' + ref.ts;
+    const known = Object.values(items).find(x => x.channel === ref.channel && x.channelName);
+    const uid = msg.user || '';
+    if (uid) await userName(uid);
+    items[key] = { key, channel: ref.channel, channelName: known ? known.channelName : '', isIm: ref.channel.startsWith('D'),
+      ts: ref.ts, user: uid, username: msg.username || (msg.bot_profile && msg.bot_profile.name) || '', text: msg.text || '',
+      permalink: /^https:\/\/[a-z0-9-]+\.slack\.com\//.test(link) ? link.split('#')[0] : '', manual: true };
+    items[key].cc = me ? isCC(items[key].text) : false;
+    const now = Date.now(), where = $('#addWhere').value;
+    if (where === 'todo') sync.state[key] = { s: 'todo', at: now };
+    else if (st(key)) sync.state[key] = { s: 'none', at: now };
+    if (where.startsWith('p:')) sync.proj[key] = { p: where.slice(2), at: now };
+    $('#addModal').classList.remove('show');
+    toast('추가했습니다');
+    schedulePush(); render();
+  } catch (e) {
+    toast(e.message === 'channel_not_found' || e.message === 'message_not_found' ? '메시지를 찾을 수 없습니다. 내가 들어가 있는 채널의 메시지인지 확인해주세요.' : explain(e), 6000);
+  } finally { btn.disabled = false; }
+};
 
 // ================= 설정 =================
 function openSettings() {
