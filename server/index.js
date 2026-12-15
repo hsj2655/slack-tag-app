@@ -48,6 +48,7 @@ const cfg = {
     emails: (process.env.ALLOWED_EMAILS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
   },
   separateBots: process.env.SEPARATE_BOTS || '',
+  hideBots: process.env.HIDE_BOTS || '',
   tailscaleUsers: (process.env.TAILSCALE_USERS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
 };
 const missing = [];
@@ -246,10 +247,14 @@ async function loadGroups() {
     groups = (j.usergroups || []).filter(g => (g.users || []).includes(me.id)).map(g => ({ id: g.id, handle: g.handle }));
   } catch (e) { log('그룹 목록을 가져오지 못했습니다 (usergroups:read 권한 확인):', slackErr(e)); }
 }
+const handles = {};
+// HIDE_BOTS 에 적은 봇이 보낸 메시지는 수집하지 않음
+const hideList = () => String(cfg.hideBots || '').split(',').map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
+const isHiddenBot = it => { const l = hideList(); return l.length > 0 && [it.username, handles[it.user], names[it.user], it.who].some(n => n && l.includes(String(n).toLowerCase())); };
 async function nameOf(uid) {
   if (!uid) return '';
   if (names[uid]) return names[uid];
-  try { const j = await user.users.info({ user: uid }); const p = j.user.profile || {}; names[uid] = p.display_name || p.real_name || j.user.name; }
+  try { const j = await user.users.info({ user: uid }); const p = j.user.profile || {}; names[uid] = p.display_name || p.real_name || j.user.name; handles[uid] = j.user.name || ''; }
   catch { names[uid] = uid; }
   return names[uid];
 }
@@ -294,7 +299,7 @@ async function search(sinceTs) {
     }
   }
   for (const it of found) { it.who = (await nameOf(it.user)) || it.username || '알 수 없음'; it.where = it.isIm ? 'DM' : '#' + it.channelName; }
-  return { found, maxTs };
+  return { found: found.filter(it => !isHiddenBot(it)), maxTs };
 }
 // 링크로만 알고 있는 항목(할 일·프로젝트에 묶인 오래된 메시지) 내용 채우기
 async function fillFromKeep(sync) {
@@ -713,7 +718,7 @@ async function main() {
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
   await app.start();
   if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
-  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots });
+  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots, hideBots: cfg.hideBots });
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);

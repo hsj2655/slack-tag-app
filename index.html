@@ -131,6 +131,9 @@
     <label for="sBots">따로 모을 봇 이름 (선택)</label>
     <input id="sBots" placeholder="예: taskbot_sales">
     <div class="hint">이 봇이 보낸 메시지는 '업무봇' 탭에 따로 모읍니다. 봇 메시지의 버튼은 슬랙에서만 누를 수 있어서 '슬랙에서 열기' 버튼을 같이 보여줍니다. 여러 개면 쉼표로 구분하세요.</div>
+    <label for="sHideBots">숨길 봇 이름 (선택)</label>
+    <input id="sHideBots" placeholder="예: taskbot_sales">
+    <div class="hint">이 봇이 보낸 메시지는 목록에 보이지 않습니다(프로젝트에 넣은 것은 제외). 쉼표로 여러 개.</div>
     <label for="sAuto">자동 새로고침 (분, 0이면 끔)</label>
     <input id="sAuto" type="number" min="0" max="120" inputmode="numeric">
     <label><input id="sNotify" type="checkbox" style="width:auto"> 새 요청이 오면 알림 띄우기 (앱이 열려 있을 때)</label>
@@ -194,8 +197,10 @@ const LS = {
 // 맥미니 서버가 이 화면을 띄울 때는 true 로 바뀝니다. 그때는 토큰을 브라우저에 두지 않고 서버가 슬랙을 대신 호출합니다.
 const PROXY = false;
 const DEFAULT_BOTS = ''; // 맥미니 서버가 .env 의 SEPARATE_BOTS 값으로 바꿔서 내려줌
+const DEFAULT_HIDE_BOTS = ''; // 맥미니 서버가 .env 의 HIDE_BOTS 값으로 바꿔서 내려줌
 const cfg = Object.assign({ token: '', emoji: '', days: 14, groups: '', auto: 5, notify: false }, LS.get('cfg', {}));
 if (cfg.bots == null) cfg.bots = DEFAULT_BOTS;
+if (cfg.hideBots == null) cfg.hideBots = DEFAULT_HIDE_BOTS;
 if (PROXY) cfg.token = ''; // 서버 모드: 브라우저에 토큰을 남기지 않음
 const ready = () => PROXY || !!cfg.token;
 // 동기화 대상: state(처리 상태), proj(프로젝트 배정), projects, keep(오래된 항목 보관용 요약)
@@ -775,14 +780,19 @@ function fmtTime(ts) {
     : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 // 설정한 봇(예: 업무봇)이 보낸 메시지인지
-const botList = () => String(cfg.bots || '').split(',').map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
-function isBot(it) { const l = botList(); if (!l.length) return false; return [it.username, userHandle[it.user], userCache[it.user]].some(n => n && l.includes(String(n).toLowerCase())); }
+const nameList = v => String(v || '').split(',').map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
+const botList = () => nameList(cfg.bots);
+const fromBot = (it, l) => l.length > 0 && [it.username, userHandle[it.user], userCache[it.user]].some(n => n && l.includes(String(n).toLowerCase()));
+function isBot(it) { return fromBot(it, botList()); }
+const isHidden = it => fromBot(it, nameList(cfg.hideBots)); // 숨길 봇이 보낸 메시지는 어디에도 표시하지 않음
 function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return isBot(it) ? 'bot' : it.grp ? 'group' : it.cc ? 'cc' : 'direct'; }
 const HOW = { confirm: '컨펌', read: '읽음', pass: '패스', emoji: '이모지' };
 
 function render() {
   const projects = projList();
-  const all = Object.values(items).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
+  $('[data-tab=bot]').style.display = botList().length ? '' : 'none';
+  if (tab === 'bot' && !botList().length) tab = 'direct';
+  const all = Object.values(items).filter(it => !isHidden(it) || projOf(it.key)).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
   const counts = { direct: 0, group: 0, bot: 0, cc: 0, todo: 0, done: 0 };
   $('#c-ai').textContent = requests.filter(r => !r.replies.length).length;
   all.forEach(it => counts[bucket(it)]++);
@@ -945,7 +955,7 @@ $('#addYes').onclick = async () => {
 // ================= 설정 =================
 function openSettings() {
   $('#sToken').value = cfg.token; $('#sEmoji').value = cfg.emoji; $('#sDays').value = cfg.days;
-  $('#sGroups').value = cfg.groups; $('#sBots').value = cfg.bots || '';
+  $('#sGroups').value = cfg.groups; $('#sBots').value = cfg.bots || ''; $('#sHideBots').value = cfg.hideBots || '';
   $('#sGroupList').textContent = autoGroups.list.length ? '자동으로 찾은 내 그룹: ' + autoGroups.list.map(g => '@' + (g.handle || g.name)).join(', ') : ''; $('#sAuto').value = cfg.auto; $('#sNotify').checked = !!cfg.notify;
   $('#settings').classList.add('show');
 }
@@ -961,6 +971,7 @@ $('#sSave').onclick = async () => {
   cfg.days = Math.min(90, Math.max(1, parseInt($('#sDays').value) || 14));
   cfg.groups = $('#sGroups').value.trim();
   cfg.bots = $('#sBots').value.trim();
+  cfg.hideBots = $('#sHideBots').value.trim();
   cfg.auto = Math.max(0, parseInt($('#sAuto').value) || 0);
   cfg.notify = $('#sNotify').checked;
   if (cfg.notify && 'Notification' in window && Notification.permission === 'default') { try { await Notification.requestPermission(); } catch {} }

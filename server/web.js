@@ -54,8 +54,9 @@ function makeAccessVerifier({ team, aud, emails, log }) {
 }
 const cookieOf = (req, name) => { const m = (req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)')); return m ? m[1] : ''; };
 
-function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBots }) {
-  const botsJs = JSON.stringify(String(separateBots || '').replace(/[^\w.,@\s-]/g, ''));
+function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBots, hideBots }) {
+  const clean = v => JSON.stringify(String(v || '').replace(/[^\w.,@\s-]/g, ''));
+  const botsJs = clean(separateBots), hideJs = clean(hideBots);
   const tsUsers = (tailscaleUsers || []).map(x => x.toLowerCase());
   const verifyAccess = access.team && access.aud ? makeAccessVerifier({ ...access, log }) : null;
   if (!verifyAccess) log('ℹ️ 웹 앱은 이 맥 안에서, 그리고 Tailscale 사설망(tailscale serve)으로만 열립니다.' + (tsUsers.length ? ' 허용 계정: ' + tsUsers.join(', ') : ''));
@@ -103,6 +104,7 @@ function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBot
         data = data.toString('utf8')
           .replace('const PROXY = false;', 'const PROXY = true;')
           .replace("const DEFAULT_BOTS = '';", 'const DEFAULT_BOTS = ' + botsJs + ';')
+          .replace("const DEFAULT_HIDE_BOTS = '';", 'const DEFAULT_HIDE_BOTS = ' + hideJs + ';')
           .replace('connect-src https://slack.com', "connect-src 'self'");
       }
       return send(res, 200, data, TYPES[path.extname(f)] || 'application/octet-stream', f === 'index.html' || f === 'sw.js' ? {} : { 'Cache-Control': 'max-age=3600' });
