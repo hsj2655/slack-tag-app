@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>슬랙 태그 관리</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4a154b">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="태그관리">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --line:#e3e5e8; --text:#1d1f23; --sub:#6b7280; --accent:#4a154b; --ok:#0f7b3f; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16171a; --card:#1f2125; --line:#33363c; --text:#e8e9eb; --sub:#9ca3af; } }
+  * { box-sizing:border-box; min-width:0; }
+  html { -webkit-text-size-adjust:100%; }
+  body { margin:0; font-family:"Pretendard","Malgun Gothic",-apple-system,system-ui,sans-serif; background:var(--bg); color:var(--text); font-size:15px; overflow-x:clip; }
+  #top { position:sticky; top:0; z-index:5; }
+  header { background:var(--accent); color:#fff; padding:calc(10px + env(safe-area-inset-top)) 16px 10px; display:flex; align-items:center; gap:8px; }
+  header h1 { font-size:17px; margin:0; margin-right:auto; white-space:nowrap; }
+  header button { background:#fff2; color:#fff; border:1px solid #fff5; border-radius:8px; padding:8px 12px; cursor:pointer; font-size:14px; min-height:38px; }
+  #status { font-size:12px; opacity:.85; padding:4px 16px; background:var(--accent); color:#fff; border-top:1px solid #fff2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  nav { display:flex; gap:2px; padding:0 8px; border-bottom:1px solid var(--line); background:var(--card); overflow-x:auto; scrollbar-width:none; }
+  nav::-webkit-scrollbar { display:none; }
+  nav button { flex:none; border:none; background:none; padding:12px 10px; font-size:14px; cursor:pointer; color:var(--sub); border-bottom:3px solid transparent; white-space:nowrap; }
+  nav button.active { color:var(--text); border-bottom-color:var(--accent); font-weight:700; }
+  .badge { display:inline-block; min-width:20px; padding:1px 6px; border-radius:10px; background:#9ca3af33; font-size:12px; margin-left:4px; text-align:center; }
+  nav button.active .badge { background:var(--accent); color:#fff; }
+  main { max-width:960px; margin:0 auto; padding:12px 12px calc(60px + env(safe-area-inset-bottom)); }
+  .toolbar input { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:16px; background:var(--card); color:var(--text); margin-bottom:10px; }
+  .item { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:10px; }
+  .meta { display:flex; gap:6px 8px; align-items:center; color:var(--sub); font-size:12px; margin-bottom:6px; flex-wrap:wrap; }
+  .meta b { color:var(--text); font-size:14px; }
+  .meta a { color:var(--sub); }
+  .tag { font-size:11px; padding:1px 6px; border-radius:4px; background:#6366f122; color:#4f46e5; }
+  .tag.cc { background:#f59e0b22; color:#b45309; }
+  .tag.done { background:#22c55e22; color:#15803d; }
+  .tag.todo { background:#ef444422; color:#b91c1c; }
+  .tag.proj { background:#0ea5e922; color:#0369a1; }
+  .text { white-space:pre-wrap; word-break:break-word; line-height:1.55; max-height:9.5em; overflow:hidden; }
+  .text.open { max-height:none; }
+  .text a { color:#1d9bd1; }
+  .more { font-size:13px; color:#1d9bd1; cursor:pointer; background:none; border:none; padding:4px 0; }
+  .mention { background:#1d9bd122; color:#1d9bd1; border-radius:3px; padding:0 2px; }
+  .mention.me { background:#facc1555; color:inherit; font-weight:700; }
+  .actions { display:flex; gap:6px; margin-top:10px; flex-wrap:wrap; align-items:center; }
+  .actions button { border:1px solid var(--line); background:var(--card); color:var(--text); border-radius:8px; padding:8px 12px; cursor:pointer; font-size:14px; min-height:40px; }
+  .actions .confirm { background:var(--ok); color:#fff; border-color:var(--ok); font-weight:600; }
+  .actions button:disabled { opacity:.5; }
+  .actions select { border:1px solid var(--line); border-radius:8px; padding:8px; font-size:14px; min-height:40px; margin-left:auto; background:var(--card); color:var(--text); max-width:100%; }
+  @media (max-width:520px) { .actions button { flex:1 1 auto; } .actions select { margin-left:0; width:100%; } }
+  .empty { text-align:center; color:var(--sub); padding:60px 0; line-height:1.7; }
+  #projbar { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+  #projbar button { border:1px solid var(--line); background:var(--card); color:var(--text); border-radius:18px; padding:7px 13px; cursor:pointer; font-size:14px; }
+  #projbar button.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #projbar button.ghost { border-style:dashed; color:var(--sub); background:none; }
+  .modal { position:fixed; inset:0; background:#0007; display:none; align-items:center; justify-content:center; z-index:10; padding:12px; }
+  .modal.show { display:flex; }
+  .box { background:var(--card); color:var(--text); border-radius:14px; padding:20px; width:min(560px,100%); max-height:90vh; overflow:auto; }
+  .box h2 { margin:0 0 10px; font-size:18px; }
+  .box label { display:block; font-size:14px; font-weight:600; margin:14px 0 4px; }
+  .box input { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font-size:16px; background:var(--bg); color:var(--text); }
+  .hint { font-size:12px; color:var(--sub); margin-top:4px; line-height:1.5; }
+  .row { display:flex; gap:8px; justify-content:flex-end; margin-top:18px; flex-wrap:wrap; }
+  .row button { padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; font-size:15px; }
+  .row .primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #toast { position:fixed; bottom:calc(20px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); background:#111827; color:#fff; padding:10px 16px; border-radius:10px; font-size:14px; display:none; z-index:20; max-width:90vw; }
+  .err { color:#fecaca; }
+</style>
+</head>
+<body>
+<div id="top">
+  <header>
+    <h1>슬랙 태그 관리</h1>
+    <button id="btnRefresh">새로고침</button>
+    <button id="btnSettings">설정</button>
+  </header>
+  <div id="status">설정이 필요합니다</div>
+  <nav id="tabs">
+    <button data-tab="direct" class="active">요청<span class="badge" id="c-direct">0</span></button>
+    <button data-tab="cc">참조(cc)<span class="badge" id="c-cc">0</span></button>
+    <button data-tab="todo">할 일<span class="badge" id="c-todo">0</span></button>
+    <button data-tab="proj">프로젝트<span class="badge" id="c-proj">0</span></button>
+    <button data-tab="done">처리 완료<span class="badge" id="c-done">0</span></button>
+  </nav>
+</div>
+<main>
+  <div class="toolbar"><input id="filter" placeholder="내용, 채널, 보낸 사람으로 찾기"></div>
+  <div id="projbar" style="display:none"></div>
+  <div id="list"></div>
+</main>
+
+<div class="modal" id="settings">
+  <div class="box">
+    <h2>설정</h2>
+    <label for="sToken">Slack User OAuth 토큰 (xoxp-…)</label>
+    <input id="sToken" type="password" placeholder="xoxp-..." autocomplete="off">
+    <div class="hint">이 기기에만 저장되고 Slack 외 다른 곳으로는 보내지 않습니다. PC와 휴대폰에 각각 한 번씩 넣어주세요.</div>
+    <label for="sEmoji">컨펌 이모지 이름</label>
+    <input id="sEmoji" placeholder="예: 확인">
+    <div class="hint">컨펌 버튼을 누르면 달릴 슬랙 이모지 이름을 콜론 없이 입력하세요.</div>
+    <label for="sDays">가져올 기간 (일)</label>
+    <input id="sDays" type="number" min="1" max="90" inputmode="numeric">
+    <label for="sGroups">함께 볼 사용자 그룹 ID (선택)</label>
+    <input id="sGroups" placeholder="예: S065L4HTF3L, S09TH0PNC84">
+    <div class="hint">내가 속한 @그룹 태그도 모아 보려면 그룹 ID를 쉼표로 입력하세요.</div>
+    <label for="sAuto">자동 새로고침 (분, 0이면 끔)</label>
+    <input id="sAuto" type="number" min="0" max="120" inputmode="numeric">
+    <label><input id="sNotify" type="checkbox" style="width:auto"> 새 요청이 오면 알림 띄우기 (앱이 열려 있을 때)</label>
+    <div class="row">
+      <button id="sCancel">닫기</button>
+      <button class="primary" id="sSave">저장하고 불러오기</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="ask">
+  <div class="box">
+    <h2 id="askTitle"></h2>
+    <input id="askInput">
+    <div class="hint" id="askHint"></div>
+    <div class="row">
+      <button id="askNo">취소</button>
+      <button class="primary" id="askYes">확인</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+{
+// ================= 저장소 =================
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('stm.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('stm.' + k, JSON.stringify(v)); } catch {} }
+};
+const cfg = Object.assign({ token: '', emoji: '', days: 14, groups: '', auto: 5, notify: false }, LS.get('cfg', {}));
+// 동기화 대상: state(처리 상태), proj(프로젝트 배정), projects, keep(오래된 항목 보관용 요약)
+// 삭제도 시간값(at)을 남겨 기기 간 병합 시 최신 값이 이깁니다.
+let sync = LS.get('sync', { state: {}, proj: {}, projects: {}, keep: {} });
+let items = LS.get('items', {});
+let userCache = LS.get('users', {});
+let me = LS.get('me', null);
+let tab = 'direct', curProj = null, autoTimer = null, loading = false;
+
+// 이전 버전(로컬 전용) 데이터 가져오기
+(function migrate() {
+  const oldState = LS.get('state', null), oldProj = LS.get('proj', null), oldProjects = LS.get('projects', null);
+  if (!oldState && !oldProj && !oldProjects) return;
+  const now = Date.now();
+  for (const [k, v] of Object.entries(oldState || {})) if (!sync.state[k]) sync.state[k] = { ...v, at: v.at || now };
+  for (const [k, v] of Object.entries(oldProj || {})) if (!sync.proj[k]) sync.proj[k] = { p: typeof v === 'string' ? v : v.p, at: now };
+  for (const p of (oldProjects || [])) if (!sync.projects[p.id]) sync.projects[p.id] = { name: p.name, at: now };
+  ['state', 'proj', 'projects'].forEach(k => localStorage.removeItem('stm.' + k));
+  LS.set('sync', sync);
+})();
+
+const $ = s => document.querySelector(s);
+const saveLocal = () => { LS.set('sync', sync); LS.set('items', items); LS.set('users', userCache); };
+const st = k => { const v = sync.state[k]; return v && v.s !== 'none' ? v : null; };
+const projOf = k => { const v = sync.proj[k]; return v && v.p ? v.p : ''; };
+const projList = () => Object.entries(sync.projects).filter(([, v]) => !v.del).map(([id, v]) => ({ id, name: v.name, at: v.at })).sort((a, b) => a.at - b.at);
+
+function toast(msg, ms = 2500) {
+  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = 'none', ms);
+}
+function ask(title, value = '', hint = '', input = true) {
+  return new Promise(res => {
+    $('#askTitle').textContent = title; $('#askHint').textContent = hint;
+    const inp = $('#askInput'); inp.style.display = input ? '' : 'none'; inp.value = value;
+    $('#ask').classList.add('show'); if (input) setTimeout(() => inp.focus(), 50);
+    const done = v => { $('#ask').classList.remove('show'); $('#askYes').onclick = $('#askNo').onclick = inp.onkeydown = null; res(v); };
+    $('#askYes').onclick = () => done(input ? inp.value.trim() : true);
+    $('#askNo').onclick = () => done(null);
+    inp.onkeydown = e => { if (e.key === 'Enter') done(inp.value.trim()); };
+  });
+}
+
+// ================= Slack API =================
+async function slack(method, params = {}) {
+  const r = await fetch('https://slack.com/api/' + method, { method: 'POST', body: new URLSearchParams({ token: cfg.token, ...params }) });
+  const j = await r.json();
+  if (!j.ok) { const e = new Error(j.error || 'unknown_error'); e.slack = j; throw e; }
+  return j;
+}
+async function userName(uid) {
+  if (userCache[uid]) return userCache[uid];
+  try { const j = await slack('users.info', { user: uid }); const p = j.user.profile || {}; userCache[uid] = p.display_name || p.real_name || j.user.name || uid; }
+  catch { userCache[uid] = uid; }
+  return userCache[uid];
+}
+function explain(e) {
+  const m = e.message;
+  if (['invalid_auth', 'not_authed', 'token_revoked', 'account_inactive'].includes(m)) return '토큰이 올바르지 않습니다. 설정에서 xoxp- 토큰을 다시 넣어주세요.';
+  if (m === 'missing_scope') return '토큰 권한이 부족합니다. 필요한 권한: ' + ((e.slack && e.slack.needed) || '');
+  if (m === 'invalid_name') return '이모지 "' + cfg.emoji + '"을 찾을 수 없습니다. 설정에서 이모지 이름을 확인해주세요.';
+  if (m === 'Failed to fetch' || m === 'Load failed') return '슬랙에 연결하지 못했습니다. 인터넷 연결을 확인해주세요.';
+  return '오류: ' + m;
+}
+
+// ================= 기기 간 동기화 (내 슬랙 '나에게 보내기' 대화방의 메시지 1개에 저장) =================
+const SYNC_HEAD = '🗂 슬랙 태그 관리 앱 동기화 데이터 (지우지 마세요)';
+let syncMsg = LS.get('syncMsg', null); // { channel, ts }
+let pushTimer = null, syncOk = null;
+
+function decodeEnt(s) { return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); }
+function mergeMap(a, b) { const out = { ...a }; for (const [k, v] of Object.entries(b || {})) if (!out[k] || (v.at || 0) > (out[k].at || 0)) out[k] = v; return out; }
+function mergeSync(remote) {
+  if (!remote) return;
+  for (const f of ['state', 'proj', 'projects', 'keep']) sync[f] = mergeMap(sync[f], remote[f]);
+}
+async function selfChannel() {
+  if (syncMsg && syncMsg.channel) return syncMsg.channel;
+  const j = await slack('conversations.open', { users: me.id });
+  return j.channel.id;
+}
+async function pullSync() {
+  const channel = await selfChannel();
+  let msg = null;
+  if (syncMsg && syncMsg.ts) {
+    const j = await slack('conversations.history', { channel, latest: syncMsg.ts, oldest: syncMsg.ts, inclusive: true, limit: 1 });
+    msg = (j.messages || [])[0] || null;
+  }
+  if (!msg) {
+    let cursor = '';
+    for (let i = 0; i < 5 && !msg; i++) {
+      const j = await slack('conversations.history', { channel, limit: 200, ...(cursor ? { cursor } : {}) });
+      msg = (j.messages || []).find(m => m.user === me.id && (m.text || '').startsWith(SYNC_HEAD)) || null;
+      cursor = j.response_metadata && j.response_metadata.next_cursor;
+      if (!cursor) break;
+    }
+  }
+  syncMsg = msg ? { channel, ts: msg.ts } : { channel, ts: null };
+  LS.set('syncMsg', syncMsg);
+  if (msg) {
+    const raw = decodeEnt(msg.text).slice(SYNC_HEAD.length).replace(/^\s*```/, '').replace(/```\s*$/, '');
+    try { mergeSync(JSON.parse(raw)); } catch { console.warn('동기화 데이터 해석 실패'); }
+  }
+}
+function compactSync() {
+  // 30일 지난 처리완료·삭제 기록은 정리 (프로젝트·할 일은 유지)
+  const cut = Date.now() - 30 * 86400000;
+  for (const [k, v] of Object.entries(sync.state)) if ((v.s === 'done' || v.s === 'none') && v.at < cut && !projOf(k)) { delete sync.state[k]; delete sync.keep[k]; }
+  for (const [k, v] of Object.entries(sync.proj)) if (!v.p && v.at < cut) delete sync.proj[k];
+  for (const [id, v] of Object.entries(sync.projects)) if (v.del && v.at < cut) delete sync.projects[id];
+  // 할 일·프로젝트 항목은 다른 기기에서도 보이도록 요약을 같이 보관
+  for (const k of Object.keys(sync.keep)) if (!projOf(k) && !(st(k) && st(k).s === 'todo')) delete sync.keep[k];
+  for (const k of Object.keys(items)) {
+    if (projOf(k) || (st(k) && st(k).s === 'todo')) {
+      const it = items[k];
+      sync.keep[k] = { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, text: it.text.slice(0, 500), permalink: it.permalink, cc: it.cc, at: sync.keep[k] ? sync.keep[k].at : Date.now() };
+    }
+  }
+}
+async function pushSync() {
+  compactSync();
+  let body = JSON.stringify(sync);
+  if (body.length > 38000) { // 슬랙 메시지 길이 제한 대비: 보관 요약 줄이기
+    for (const v of Object.values(sync.keep)) v.text = v.text.slice(0, 120);
+    body = JSON.stringify(sync);
+  }
+  const text = SYNC_HEAD + '\n```' + body + '```';
+  const channel = await selfChannel();
+  if (syncMsg && syncMsg.ts) {
+    try { await slack('chat.update', { channel, ts: syncMsg.ts, text }); return; }
+    catch (e) { if (e.message !== 'message_not_found') throw e; }
+  }
+  const j = await slack('chat.postMessage', { channel, text, unfurl_links: false });
+  syncMsg = { channel, ts: j.ts }; LS.set('syncMsg', syncMsg);
+}
+function schedulePush() {
+  saveLocal();
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(async () => {
+    try { await pullSync(); await pushSync(); saveLocal(); syncOk = true; render(); }
+    catch (e) { syncOk = false; console.warn(e); toast('동기화 실패: ' + explain(e), 5000); }
+  }, 1500);
+}
+
+// ================= cc 판별 =================
+// 같은 줄에서 내 태그(또는 내 그룹 태그) 앞에 cc 표시가 있으면 참조
+// 인식: cc, cc., cc:, CC., c.c, .cc, 참조
+const CC_RE = /(?:^|[^a-z0-9])\.?c\.?c(?![a-z0-9])|참조/i;
+const groupIds = () => (cfg.groups || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+function isCC(text) {
+  const toks = ['<@' + me.id]; groupIds().forEach(g => toks.push('<!subteam^' + g, '<@' + g));
+  let found = false;
+  for (const line of (text || '').split('\n')) {
+    let idx = -1;
+    for (const t of toks) { const i = line.indexOf(t); if (i >= 0 && (idx < 0 || i < idx)) idx = i; }
+    if (idx < 0) continue;
+    found = true;
+    if (!CC_RE.test(line.slice(0, idx))) return false;
+  }
+  return found;
+}
+
+// ================= 불러오기 =================
+async function refresh() {
+  if (!cfg.token) { openSettings(); return; }
+  if (loading) return;
+  loading = true;
+  setStatus('불러오는 중…');
+  try {
+    const auth = await slack('auth.test');
+    me = { id: auth.user_id, name: auth.user }; LS.set('me', me);
+
+    try { await pullSync(); syncOk = true; } catch (e) { syncOk = false; console.warn('동기화 불러오기 실패', e); }
+
+    const d = new Date(Date.now() - (cfg.days + 1) * 86400000);
+    const after = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const queries = ['<@' + me.id + '> after:' + after];
+    groupIds().forEach(g => queries.push('<!subteam^' + g + '> after:' + after));
+
+    const seen = new Set(), fresh = [];
+    for (const q of queries) {
+      for (let page = 1; page <= 5; page++) {
+        const j = await slack('search.messages', { query: q, count: 100, page, sort: 'timestamp', sort_dir: 'desc' });
+        const m = j.messages || {};
+        for (const x of (m.matches || [])) {
+          if (!x.channel || !x.ts) continue;
+          const key = x.channel.id + ':' + x.ts;
+          if (seen.has(key) || x.user === me.id) continue;
+          seen.add(key);
+          if (!items[key]) fresh.push(key);
+          items[key] = { key, channel: x.channel.id, channelName: x.channel.name || '', isIm: !!x.channel.is_im, ts: x.ts, user: x.user || '', username: x.username || '', text: x.text || '', permalink: x.permalink || '' };
+        }
+        if (!m.paging || page >= m.paging.pages) break;
+      }
+    }
+    // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
+    for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, ...v };
+    for (const k of Object.keys(items)) items[k].cc = isCC(items[k].text);
+
+    // 슬랙에서 이미 리액션 단 건은 자동 처리완료
+    for (const k of fresh.filter(k => !sync.state[k]).slice(0, 40)) {
+      const it = items[k];
+      try {
+        const j = await slack('reactions.get', { channel: it.channel, timestamp: it.ts });
+        const mine = ((j.message && j.message.reactions) || []).filter(r => (r.users || []).includes(me.id)).map(r => r.name);
+        if (mine.includes(cfg.emoji)) sync.state[k] = { s: 'done', how: 'confirm', at: Date.now(), auto: true };
+        else if (mine.includes('eyes')) sync.state[k] = { s: 'done', how: 'read', at: Date.now(), auto: true };
+      } catch {}
+    }
+
+    const uids = new Set();
+    Object.values(items).forEach(it => { if (it.user) uids.add(it.user); (it.text.match(/<@([UW][A-Z0-9]+)/g) || []).forEach(s => uids.add(s.slice(2))); });
+    for (const u of uids) if (!userCache[u]) await userName(u);
+
+    const cutoff = Date.now() / 1000 - Math.max(cfg.days, 30) * 86400;
+    for (const k of Object.keys(items)) if (parseFloat(items[k].ts) < cutoff && (!st(k) || st(k).s === 'done') && !projOf(k)) delete items[k];
+
+    saveLocal();
+    notifyNew(fresh.filter(k => items[k] && !items[k].cc && !st(k)));
+    const t = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    setStatus(t + ' 업데이트' + (fresh.length ? ' · 새 항목 ' + fresh.length + '건' : '') + (syncOk === false ? ' · ⚠ 동기화 안 됨' : ' · 동기화됨'));
+  } catch (e) {
+    setStatus('<span class="err">' + esc(explain(e)) + '</span>', true);
+    toast(explain(e), 6000);
+  } finally { loading = false; render(); }
+}
+function setStatus(s, html) { const el = $('#status'); if (html) el.innerHTML = s; else el.textContent = s; }
+
+let firstLoad = true;
+function notifyNew(keys) {
+  if (firstLoad) { firstLoad = false; return; }
+  if (!cfg.notify || !keys.length || !('Notification' in window) || Notification.permission !== 'granted') return;
+  const it = items[keys[0]];
+  const title = keys.length > 1 ? '새 요청 ' + keys.length + '건' : (userCache[it.user] || it.username || '새 요청') + ' · ' + (it.isIm ? 'DM' : '#' + it.channelName);
+  const body = plain(it.text).slice(0, 120);
+  const opt = { body, icon: 'icon-192.png', tag: 'stm-new' };
+  navigator.serviceWorker && navigator.serviceWorker.ready
+    ? navigator.serviceWorker.ready.then(r => r.showNotification(title, opt)).catch(() => new Notification(title, opt))
+    : new Notification(title, opt);
+}
+
+// ================= 버튼 동작 =================
+async function act(key, how, card) {
+  const it = items[key]; if (!it) return;
+  card.querySelectorAll('button').forEach(b => b.disabled = true);
+  const now = Date.now();
+  try {
+    if (how === 'confirm' || how === 'read') {
+      const name = how === 'confirm' ? cfg.emoji : 'eyes';
+      try { await slack('reactions.add', { channel: it.channel, timestamp: it.ts, name }); } catch (e) { if (e.message !== 'already_reacted') throw e; }
+      sync.state[key] = { s: 'done', how, at: now };
+      toast(how === 'confirm' ? ':' + cfg.emoji + ': 컨펌 완료' : '👀 읽음 표시 완료');
+    } else if (how === 'pass') { sync.state[key] = { s: 'done', how: 'pass', at: now }; toast('패스 처리했습니다'); }
+    else if (how === 'todo') { sync.state[key] = { s: 'todo', at: now }; toast('할 일로 옮겼습니다'); }
+    else if (how === 'restore') { sync.state[key] = { s: 'none', at: now }; toast('할 일에서 뺐습니다'); }
+    else if (how === 'undo') {
+      const prev = st(key) && st(key).how;
+      const name = prev === 'confirm' ? cfg.emoji : prev === 'read' ? 'eyes' : null;
+      if (name) { try { await slack('reactions.remove', { channel: it.channel, timestamp: it.ts, name }); } catch (e) { if (e.message !== 'no_reaction') throw e; } }
+      sync.state[key] = { s: 'none', at: now };
+      toast('처리를 취소했습니다' + (name ? ' (리액션도 제거)' : ''));
+    }
+    schedulePush(); render();
+  } catch (e) { toast(explain(e), 6000); card.querySelectorAll('button').forEach(b => b.disabled = false); }
+}
+
+// ================= 화면 =================
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function plain(raw) {
+  return decodeEnt(raw.replace(/<([^>]+)>/g, (_, inner) => {
+    const [t, l] = inner.split('|');
+    if (/^@[UW]/.test(t)) return '@' + (userCache[t.slice(1)] || l || '');
+    return l || (t.startsWith('#') ? '#' : '') + (/^[@!#]/.test(t) ? '' : t);
+  }));
+}
+function fmtText(raw) {
+  const gids = groupIds();
+  return raw.split(/(<[^>]+>)/g).map(part => {
+    if (!part.startsWith('<') || !part.endsWith('>')) return esc(decodeEnt(part));
+    const [target, label] = part.slice(1, -1).split('|');
+    if (/^@[UW]/.test(target)) { const uid = target.slice(1); return '<span class="mention' + (me && uid === me.id ? ' me' : '') + '">@' + esc(userCache[uid] || label || uid) + '</span>'; }
+    if (target.startsWith('@S') || target.startsWith('!subteam^')) {
+      const gid = target.replace('!subteam^', '').replace('@', '');
+      return '<span class="mention' + (gids.includes(gid) ? ' me' : '') + '">' + esc(label ? (label.startsWith('@') ? label : '@' + label) : '@그룹') + '</span>';
+    }
+    if (target.startsWith('#C')) return '<span class="mention">#' + esc(label || target.slice(1)) + '</span>';
+    if (target.startsWith('!')) return '<span class="mention">@' + esc(label || target.slice(1)) + '</span>';
+    if (target.startsWith('tel:')) return esc(label || target.slice(4));
+    if (/^https:/.test(target)) return '<a href="' + esc(target) + '" target="_blank" rel="noopener">' + esc(label || target) + '</a>';
+    return esc(label || target);
+  }).join('');
+}
+function fmtTime(ts) {
+  const d = new Date(parseFloat(ts) * 1000);
+  return d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return it.cc ? 'cc' : 'direct'; }
+const HOW = { confirm: '컨펌', read: '읽음', pass: '패스' };
+
+function render() {
+  const projects = projList();
+  const all = Object.values(items).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
+  const counts = { direct: 0, cc: 0, todo: 0, done: 0 };
+  all.forEach(it => counts[bucket(it)]++);
+  for (const k in counts) $('#c-' + k).textContent = counts[k];
+  $('#c-proj').textContent = projects.length;
+  document.title = (counts.direct ? '(' + counts.direct + ') ' : '') + '슬랙 태그 관리';
+  if (navigator.setAppBadge) (counts.direct ? navigator.setAppBadge(counts.direct) : navigator.clearAppBadge()).catch(() => {});
+
+  if (curProj && !projects.find(p => p.id === curProj)) curProj = null;
+  if (!curProj && projects.length) curProj = projects[0].id;
+  renderProjBar(projects);
+
+  if (!cfg.token) { $('#list').innerHTML = '<div class="empty">오른쪽 위 <b>설정</b>에서 슬랙 토큰을 넣어주세요.</div>'; return; }
+  const q = $('#filter').value.trim().toLowerCase();
+  let list = tab === 'proj' ? all.filter(it => curProj && projOf(it.key) === curProj) : all.filter(it => bucket(it) === tab);
+  if (q) list = list.filter(it => (plain(it.text) + ' ' + it.channelName + ' ' + (userCache[it.user] || it.username)).toLowerCase().includes(q));
+  if (tab === 'done') list.sort((a, b) => (st(b.key).at || 0) - (st(a.key).at || 0));
+
+  if (!list.length) {
+    $('#list').innerHTML = '<div class="empty">' + ({
+      direct: '처리할 요청이 없습니다 🎉', cc: '참조 알림이 없습니다', todo: '할 일이 없습니다', done: '처리한 항목이 없습니다',
+      proj: projects.length ? '이 프로젝트에 묶인 메시지가 없습니다.<br>다른 탭의 카드 아래 프로젝트 선택 상자에서 고르면 여기로 모입니다.' : '<b>+ 새 프로젝트</b>로 프로젝트를 먼저 만들어주세요.'
+    }[tab]) + '</div>';
+    return;
+  }
+  const opts = projects.map(p => [p.id, p.name]);
+  $('#list').innerHTML = list.map(it => {
+    const s = st(it.key), b = bucket(it), pid = projOf(it.key);
+    const pj = projects.find(p => p.id === pid);
+    let tags = it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
+    if (b === 'todo') tags += ' <span class="tag todo">할 일</span>';
+    if (pj && tab !== 'proj') tags += ' <span class="tag proj">' + esc(pj.name) + '</span>';
+    if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
+    const btns = b === 'done' ? '<button data-a="undo">처리 취소</button>'
+      : '<button class="confirm" data-a="confirm">✅ 컨펌</button><button data-a="read">👀 읽음</button><button data-a="pass">패스</button>' +
+        (b === 'todo' ? '<button data-a="restore">할 일 해제</button>' : '<button data-a="todo">📌 할 일</button>');
+    const sel = opts.length ? '<select data-proj aria-label="프로젝트"><option value="">프로젝트 없음</option>' + opts.map(([id, n]) => '<option value="' + esc(id) + '"' + (pid === id ? ' selected' : '') + '>📁 ' + esc(n) + '</option>').join('') + '</select>' : '';
+    const link = /^https:/.test(it.permalink) ? '<a href="' + esc(it.permalink) + '" target="_blank" rel="noopener">슬랙에서 열기 ↗</a>' : '';
+    return '<div class="item" data-k="' + esc(it.key) + '"><div class="meta"><b>' + esc(userCache[it.user] || it.username || '알 수 없음') + '</b><span>' + esc(it.isIm ? 'DM' : '#' + (it.channelName || it.channel)) + '</span><span>' + fmtTime(it.ts) + '</span>' + tags + link + '</div>' +
+      '<div class="text">' + fmtText(it.text) + '</div><button class="more" style="display:none">더 보기</button>' +
+      '<div class="actions">' + btns + sel + '</div></div>';
+  }).join('');
+  document.querySelectorAll('.item .text').forEach(el => {
+    if (el.scrollHeight > el.clientHeight + 4) {
+      const m = el.nextElementSibling; m.style.display = 'inline';
+      m.onclick = () => { el.classList.toggle('open'); m.textContent = el.classList.contains('open') ? '접기' : '더 보기'; };
+    }
+  });
+}
+function renderProjBar(projects) {
+  const bar = $('#projbar');
+  bar.style.display = tab === 'proj' ? 'flex' : 'none';
+  if (tab !== 'proj') return;
+  const cnt = id => Object.keys(items).filter(k => projOf(k) === id).length;
+  bar.innerHTML = projects.map(p => '<button class="' + (p.id === curProj ? 'active' : '') + '" data-p="' + esc(p.id) + '">' + esc(p.name) + ' <span class="badge">' + cnt(p.id) + '</span></button>').join('') +
+    '<button class="ghost" data-new>+ 새 프로젝트</button>' + (curProj ? '<button class="ghost" data-ren>이름 변경</button><button class="ghost" data-del>삭제</button>' : '');
+}
+
+$('#projbar').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.p) { curProj = b.dataset.p; render(); return; }
+  if ('new' in b.dataset) {
+    const name = await ask('새 프로젝트 이름'); if (!name) return;
+    const id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    sync.projects[id] = { name, at: Date.now() }; curProj = id; schedulePush(); render(); return;
+  }
+  const p = sync.projects[curProj]; if (!p) return;
+  if ('ren' in b.dataset) { const n = await ask('프로젝트 이름 변경', p.name); if (n) { sync.projects[curProj] = { name: n, at: Date.now() }; schedulePush(); render(); } return; }
+  if ('del' in b.dataset) {
+    if (!await ask('"' + p.name + '" 프로젝트를 삭제할까요?', '', '메시지는 지워지지 않고 프로젝트 묶음만 풀립니다.', false)) return;
+    const now = Date.now();
+    sync.projects[curProj] = { name: p.name, del: true, at: now };
+    for (const k of Object.keys(sync.proj)) if (sync.proj[k].p === curProj) sync.proj[k] = { p: '', at: now };
+    curProj = null; schedulePush(); render();
+  }
+});
+$('#list').addEventListener('change', e => {
+  const sel = e.target.closest('select[data-proj]'); if (!sel) return;
+  const key = sel.closest('.item').dataset.k;
+  sync.proj[key] = { p: sel.value, at: Date.now() };
+  const p = sync.projects[sel.value];
+  toast(p ? '"' + p.name + '" 프로젝트에 묶었습니다' : '프로젝트에서 뺐습니다');
+  schedulePush(); render();
+});
+$('#list').addEventListener('click', e => {
+  const b = e.target.closest('.actions button'); if (!b) return;
+  const card = b.closest('.item'); act(card.dataset.k, b.dataset.a, card);
+});
+$('#tabs').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  tab = b.dataset.tab;
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('active', x === b));
+  window.scrollTo(0, 0); render();
+});
+$('#filter').addEventListener('input', render);
+
+// ================= 설정 =================
+function openSettings() {
+  $('#sToken').value = cfg.token; $('#sEmoji').value = cfg.emoji; $('#sDays').value = cfg.days;
+  $('#sGroups').value = cfg.groups; $('#sAuto').value = cfg.auto; $('#sNotify').checked = !!cfg.notify;
+  $('#settings').classList.add('show');
+}
+$('#btnSettings').onclick = openSettings;
+$('#sCancel').onclick = () => $('#settings').classList.remove('show');
+$('#sSave').onclick = async () => {
+  const newToken = $('#sToken').value.trim();
+  if (newToken !== cfg.token) { syncMsg = null; LS.set('syncMsg', null); }
+  cfg.token = newToken;
+  cfg.emoji = $('#sEmoji').value.trim().replace(/^:|:$/g, '');
+  if (!cfg.emoji) { toast('컨펌 이모지 이름을 입력해주세요'); return; }
+  cfg.days = Math.min(90, Math.max(1, parseInt($('#sDays').value) || 14));
+  cfg.groups = $('#sGroups').value.trim();
+  cfg.auto = Math.max(0, parseInt($('#sAuto').value) || 0);
+  cfg.notify = $('#sNotify').checked;
+  if (cfg.notify && 'Notification' in window && Notification.permission === 'default') { try { await Notification.requestPermission(); } catch {} }
+  LS.set('cfg', cfg);
+  $('#settings').classList.remove('show');
+  setupAuto(); refresh();
+};
+$('#btnRefresh').onclick = refresh;
+function setupAuto() {
+  clearInterval(autoTimer);
+  if (cfg.auto > 0) autoTimer = setInterval(() => { if (!document.hidden || cfg.notify) refresh(); }, cfg.auto * 60000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && cfg.token && !loading) refresh(); });
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+render(); setupAuto();
+if (cfg.token) refresh(); else openSettings();
+}
+</script>
+</body>
+</html>
