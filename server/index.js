@@ -10,9 +10,24 @@ const fs = require('fs');
 const path = require('path');
 const { App, LogLevel } = require('@slack/bolt');
 const { WebClient } = require('@slack/web-api');
+const otp = require('./otp');
+const { startWeb } = require('./web');
 
 // ================= 설정 =================
 loadDotEnv(path.join(__dirname, '.env'));
+// OTP 등록: node index.js --otp-setup  → .env 에 OTP_SECRET 을 만들고, 휴대폰 OTP 앱에 넣을 키를 화면에 보여줌
+if (process.argv.includes('--otp-setup')) {
+  const envFile = path.join(__dirname, '.env');
+  let env = ''; try { env = fs.readFileSync(envFile, 'utf8'); } catch {}
+  const secret = otp.newSecret();
+  env = /^OTP_SECRET=.*$/m.test(env) ? env.replace(/^OTP_SECRET=.*$/m, 'OTP_SECRET=' + secret) : env.replace(/\n?$/, '\nOTP_SECRET=' + secret + '\n');
+  fs.writeFileSync(envFile, env, { mode: 0o600 });
+  console.log('\nGoogle OTP(또는 1Password 등) 앱에서 "설정 키 입력"을 고르고 아래 값을 넣으세요. (시간 기준)');
+  console.log('  계정 이름: 슬랙 태그 관리');
+  console.log('  키: ' + secret.match(/.{1,4}/g).join(' '));
+  console.log('\n이 키는 이 맥의 .env 에만 저장됐습니다. 슬랙·메신저로 보내지 마세요. 등록이 끝나면 이 창을 닫으세요.\n');
+  process.exit(0);
+}
 const cfg = {
   appToken: process.env.SLACK_APP_TOKEN || '',
   botToken: process.env.SLACK_BOT_TOKEN || '',
@@ -23,6 +38,14 @@ const cfg = {
   sendCc: process.env.SEND_CC !== 'false',
   sendGroup: process.env.SEND_GROUP !== 'false',
   dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
+  otpSecret: (process.env.OTP_SECRET || '').trim(),
+  webPort: parseInt(process.env.WEB_PORT || '8787', 10) || 0,
+  webDir: process.env.WEB_DIR || (fs.existsSync(path.join(__dirname, 'web', 'index.html')) ? path.join(__dirname, 'web') : path.join(__dirname, '..')),
+  access: {
+    team: (process.env.CF_ACCESS_TEAM || '').trim().replace(/\.cloudflareaccess\.com.*$/, '').replace(/^https?:\/\//, ''),
+    aud: (process.env.CF_ACCESS_AUD || '').trim(),
+    emails: (process.env.ALLOWED_EMAILS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
+  },
 };
 const missing = [];
 if (!/^xapp-/.test(cfg.appToken)) missing.push('SLACK_APP_TOKEN (xapp-…)');
@@ -411,6 +434,30 @@ function publishHome(delay = 500) {
 }
 app.event('app_home_opened', async ({ event }) => { if (event.tab === 'home' && event.user === me.id) publishHome(0); });
 
+// ================= OTP (Claude 요청·프로젝트 삭제 때 한 번 더 확인) =================
+const otpState = { okUntil: 0, fails: 0, lockUntil: 0 };
+const OTP_GRACE = 30 * 60000;
+const otpNeeded = () => !!cfg.otpSecret && Date.now() > otpState.okUntil;
+const otpBlocks = () => otpNeeded() ? [{ type: 'input', block_id: 'otp', label: { type: 'plain_text', text: 'OTP 6자리' },
+  hint: { type: 'plain_text', text: '휴대폰 OTP 앱의 "슬랙 태그 관리" 코드. 맞으면 30분 동안은 다시 묻지 않습니다.' },
+  element: { type: 'plain_text_input', action_id: 'v', min_length: 6, max_length: 6, placeholder: { type: 'plain_text', text: '123456' } } }] : [];
+// 문제 없으면 null, 아니면 입력창 아래에 보여줄 오류 문구
+function otpCheck(view) {
+  if (!cfg.otpSecret) return null;
+  const v = view.state.values.otp && view.state.values.otp.v && view.state.values.otp.v.value;
+  if (v == null) return otpNeeded() ? '시간이 지나 OTP 확인이 다시 필요합니다. 창을 닫고 다시 열어주세요.' : null;
+  if (Date.now() < otpState.lockUntil) return '여러 번 틀려서 ' + new Date(otpState.lockUntil).toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' }) + '까지 잠겼습니다.';
+  if (otp.verify(cfg.otpSecret, v)) { otpState.okUntil = Date.now() + OTP_GRACE; otpState.fails = 0; return null; }
+  otpState.fails++;
+  log('⚠️ OTP가 틀렸습니다 (' + otpState.fails + '회)');
+  if (otpState.fails >= 5) {
+    otpState.lockUntil = Date.now() + 15 * 60000; otpState.fails = 0;
+    app.client.chat.postMessage({ channel: botDm, text: '⚠️ OTP가 5번 틀려서 15분 동안 Claude 요청·프로젝트 삭제를 잠갔습니다. 본인이 아니라면 슬랙 비밀번호를 바꿔주세요.' }).catch(() => {});
+    return '5번 틀려서 15분 동안 잠갔습니다.';
+  }
+  return 'OTP가 맞지 않습니다.';
+}
+
 // ================= 본인 잠금 =================
 // 버튼·메뉴·입력창·이벤트는 나(토큰 주인)와 우리 워크스페이스에서 온 것만 처리합니다.
 app.use(async ({ body, ack, next }) => {
@@ -498,7 +545,7 @@ app.action('stm_projmenu', async ({ ack, body, action, client }) => {
   if (how === 'delete') return client.views.open({ trigger_id: body.trigger_id, view: {
     type: 'modal', callback_id: 'stm_delete_v', private_metadata: pid,
     title: { type: 'plain_text', text: '프로젝트 삭제' }, submit: { type: 'plain_text', text: '삭제' }, close: { type: 'plain_text', text: '취소' },
-    blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*' + p.name + '* 프로젝트를 삭제할까요?\n메시지는 지워지지 않고 프로젝트 묶음만 풀립니다.' } }] } });
+    blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*' + p.name + '* 프로젝트를 삭제할까요?\n메시지는 지워지지 않고 프로젝트 묶음만 풀립니다.' } }, ...otpBlocks()] } });
 });
 app.view('stm_rename_v', async ({ ack, view }) => {
   await ack();
@@ -507,6 +554,7 @@ app.view('stm_rename_v', async ({ ack, view }) => {
   publishHome();
 });
 app.view('stm_delete_v', async ({ ack, view }) => {
+  const bad = otpCheck(view); if (bad) return ack({ response_action: 'errors', errors: { otp: bad } });
   await ack();
   const pid = view.private_metadata;
   await editSync((s, now) => {
@@ -560,11 +608,13 @@ async function openAsk(client, trigger, target) {
     blocks: [
       { type: 'context', elements: [{ type: 'mrkdwn', text: ctx }] },
       { type: 'input', block_id: 'b', label: { type: 'plain_text', text: '요청 내용' }, element: { type: 'plain_text_input', action_id: 'v', multiline: true, placeholder: { type: 'plain_text', text: '예: 누가 뭘 기다리는지 정리해줘 / 답장 초안 써줘' } } },
+      ...otpBlocks(),
       { type: 'context', elements: [{ type: 'mrkdwn', text: '평일 9시~19시 매시 13분에 Claude가 처리해서 이 대화창 스레드로 답합니다. Claude는 다른 사람에게 메시지를 보내지 않고 초안만 드립니다.' }] },
     ] } });
 }
 const slackEsc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 app.view('stm_ask_v', async ({ ack, view }) => {
+  const bad = otpCheck(view); if (bad) return ack({ response_action: 'errors', errors: { otp: bad } });
   await ack();
   const target = JSON.parse(view.private_metadata || '{}');
   const text = (view.state.values.b.v.value || '').trim(); if (!text) return;
@@ -652,9 +702,11 @@ async function main() {
   botUserId = b.user_id;
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
   await app.start();
+  if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
+  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access });
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
+module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };

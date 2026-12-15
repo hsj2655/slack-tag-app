@@ -10,7 +10,7 @@
 - 위쪽 버튼: 새로고침, + 프로젝트, Claude에게 요청
 
 - 소켓 모드: 서버가 슬랙으로 먼저 연결하므로 공유기 포트 열기·도메인이 필요 없습니다.
-- 외부로 나가는 연결은 slack.com 뿐입니다. 토큰은 이 컴퓨터(또는 NAS)의 `.env` 파일에만 저장됩니다.
+- 외부로 나가는 연결은 slack.com 뿐입니다(클라우드플레어 로그인을 켜면 로그인 검증용 공개키를 cloudflareaccess.com 에서 받습니다). 토큰은 이 컴퓨터(또는 NAS)의 `.env` 파일에만 저장됩니다.
 - 메시지 내용은 저장하지 않습니다. `data/state.json`에는 메시지 번호와 카드 위치만 남습니다.
 - 처음 실행한 시점 이후에 온 태그부터 카드로 보냅니다.
 
@@ -53,6 +53,20 @@
 3. Docker 앱 → **프로젝트(Project)** → 만들기 → 경로로 위 폴더 선택 → `docker-compose.yml`이 자동으로 잡히면 **배포**
 4. 컨테이너 로그에 "슬랙에 연결했습니다"가 보이면 완료. NAS가 켜져 있는 동안 계속 동작하고, 재부팅해도 자동으로 다시 켜집니다.
 5. **데스크탑 서버는 꼭 끄세요.** 두 곳에서 동시에 돌리면 카드가 두 번 옵니다.
+
+## 보안 (2단계 확인)
+
+- **슬랙 계정 2단계 인증**: 슬랙 프로필 › 계정 › 2단계 인증을 켜세요. 휴대폰·PC 슬랙 앱 홈 탭의 관문입니다.
+- **본인 잠금**: 서버는 토큰 주인(나)과 우리 워크스페이스에서 온 버튼·입력만 처리합니다. 다른 요청은 로그에 남기고 무시합니다.
+- **OTP**: Claude 요청과 프로젝트 삭제는 휴대폰 OTP 앱의 6자리 코드를 한 번 더 묻습니다(맞으면 30분간 안 물음, 5번 틀리면 15분 잠금).
+  등록: 맥미니 터미널에서 `cd ~/slack-tag-server && node index.js --otp-setup` → 나온 키를 Google OTP 앱의 "설정 키 입력"에 넣기 → 서버 재시작
+- **PC 웹 앱 = 맥미니 + 클라우드플레어 로그인**: 서버가 `http://localhost:8787`에 웹 앱을 띄우고 슬랙 호출을 대신 합니다. 슬랙 토큰은 브라우저에 남지 않습니다.
+  1. Cloudflare 대시보드 › Zero Trust › Networks › Tunnels › Create a tunnel(Cloudflared) → 이름 `slack-tag` → macOS 설치 명령을 맥미니 터미널에서 실행
+  2. 같은 터널의 Public Hostname: 예) `tag.내도메인` → Service `HTTP` `localhost:8787`
+  3. Zero Trust › Access › Applications › Add (Self-hosted) → 도메인 `tag.내도메인` → Policy: Allow, Include **Emails** = 내 이메일 → 로그인 방법은 One-time PIN 또는 Google
+  4. 만든 애플리케이션의 **Application Audience (AUD) Tag**를 복사 → `.env`에 `CF_ACCESS_TEAM`(팀 이름), `CF_ACCESS_AUD`, `ALLOWED_EMAILS` 넣고 서버 재시작
+  5. PC 브라우저에서 `https://tag.내도메인` 접속 → 클라우드플레어 로그인 → 웹 앱. 예전 GitHub 주소의 웹 앱은 설정에서 토큰을 지우고 그만 쓰세요.
+- **업데이트**: `update-mac.command` 더블클릭 → 깃허브 최신 코드로 바꾸고 서버를 다시 시작합니다(.env, data 유지).
 
 ## 문제 해결
 

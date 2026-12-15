@@ -186,7 +186,11 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem('stm.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { try { localStorage.setItem('stm.' + k, JSON.stringify(v)); } catch {} }
 };
+// 맥미니 서버가 이 화면을 띄울 때는 true 로 바뀝니다. 그때는 토큰을 브라우저에 두지 않고 서버가 슬랙을 대신 호출합니다.
+const PROXY = false;
 const cfg = Object.assign({ token: '', emoji: '', days: 14, groups: '', auto: 5, notify: false }, LS.get('cfg', {}));
+if (PROXY) cfg.token = ''; // 서버 모드: 브라우저에 토큰을 남기지 않음
+const ready = () => PROXY || !!cfg.token;
 // 동기화 대상: state(처리 상태), proj(프로젝트 배정), projects, keep(오래된 항목 보관용 요약)
 // 삭제도 시간값(at)을 남겨 기기 간 병합 시 최신 값이 이깁니다.
 let sync = LS.get('sync', { state: {}, proj: {}, projects: {}, keep: {} });
@@ -245,7 +249,10 @@ function ask(title, value = '', hint = '', input = true) {
 
 // ================= Slack API =================
 async function slack(method, params = {}) {
-  const r = await fetch('https://slack.com/api/' + method, { method: 'POST', body: new URLSearchParams({ token: cfg.token, ...params }) });
+  const r = PROXY
+    ? await fetch('api/' + method, { method: 'POST', body: new URLSearchParams(params), credentials: 'same-origin', headers: { 'X-STM': '1' } })
+    : await fetch('https://slack.com/api/' + method, { method: 'POST', body: new URLSearchParams({ token: cfg.token, ...params }) });
+  if (PROXY && (r.status === 401 || r.status === 403 || r.redirected)) { const e = new Error('access_denied'); throw e; }
   const j = await r.json();
   if (!j.ok) { const e = new Error(j.error || 'unknown_error'); e.slack = j; throw e; }
   return j;
@@ -261,6 +268,7 @@ function explain(e) {
   if (['invalid_auth', 'not_authed', 'token_revoked', 'account_inactive'].includes(m)) return '토큰이 올바르지 않습니다. 설정에서 xoxp- 토큰을 다시 넣어주세요.';
   if (m === 'missing_scope') return '토큰 권한이 부족합니다. 필요한 권한: ' + ((e.slack && e.slack.needed) || '');
   if (m === 'invalid_name') return '이모지 "' + cfg.emoji + '"을 찾을 수 없습니다. 설정에서 이모지 이름을 확인해주세요.';
+  if (m === 'access_denied') return '로그인이 만료됐습니다. 페이지를 새로고침해서 다시 로그인해주세요.';
   if (m === 'Failed to fetch' || m === 'Load failed') return '슬랙에 연결하지 못했습니다. 인터넷 연결을 확인해주세요.';
   if (m === 'sync_unreadable' || m === 'sync_part_missing') return '동기화 데이터를 읽지 못해 저장을 멈췄습니다(덮어쓰기 방지). 잠시 뒤 새로고침해주세요.';
   if (m === 'sync_too_big' || m === 'msg_too_long') return '할 일·프로젝트에 묶인 메시지가 너무 많아 동기화 데이터가 슬랙 메시지 한도를 넘었습니다. 오래된 할 일을 정리해주세요.';
@@ -565,7 +573,7 @@ async function myReactions(pages) {
   return out;
 }
 async function refresh(full = false) {
-  if (!cfg.token) { openSettings(); return; }
+  if (!ready()) { openSettings(); return; }
   if (loading) return;
   loading = true;
   setStatus('불러오는 중…');
@@ -754,8 +762,8 @@ function render() {
   renderProjBar(projects);
   renderReport(projects);
 
-  if (tab === 'ai' && cfg.token) { renderRequests(); return; }
-  if (!cfg.token) { $('#list').innerHTML = '<div class="empty">오른쪽 위 <b>설정</b>에서 슬랙 토큰을 넣어주세요.</div>'; return; }
+  if (tab === 'ai' && ready()) { renderRequests(); return; }
+  if (!ready()) { $('#list').innerHTML = '<div class="empty">오른쪽 위 <b>설정</b>에서 슬랙 토큰을 넣어주세요.</div>'; return; }
   const q = $('#filter').value.trim().toLowerCase();
   let list = tab === 'proj' ? all.filter(it => curProj && projOf(it.key) === curProj) : all.filter(it => bucket(it) === tab);
   if (q) list = list.filter(it => (plain(it.text) + ' ' + it.channelName + ' ' + (userCache[it.user] || it.username)).toLowerCase().includes(q));
@@ -861,7 +869,7 @@ function parseLink(url) {
   return { channel: m[1], ts: m[2] + '.' + m[3] };
 }
 $('#btnAdd').onclick = () => {
-  if (!cfg.token || !me) { openSettings(); return; }
+  if (!ready() || !me) { openSettings(); return; }
   const projects = projList();
   $('#addWhere').innerHTML = '<option value="todo">할 일</option><option value="inbox">요청 목록</option>' +
     projects.map(p => '<option value="p:' + esc(p.id) + '">📁 ' + esc(p.name) + ' (프로젝트)</option>').join('');
@@ -913,7 +921,7 @@ $('#sSave').onclick = async () => {
   const newToken = $('#sToken').value.trim();
   const scopeChanged = newToken !== cfg.token || String(cfg.days) !== $('#sDays').value.trim() || cfg.groups !== $('#sGroups').value.trim();
   if (newToken !== cfg.token) { syncMsg = null; LS.set('syncMsg', null); }
-  cfg.token = newToken;
+  if (!PROXY) cfg.token = newToken;
   cfg.emoji = $('#sEmoji').value.trim().replace(/^:|:$/g, '');
   if (!cfg.emoji) { toast('컨펌 이모지 이름을 입력해주세요'); return; }
   cfg.days = Math.min(90, Math.max(1, parseInt($('#sDays').value) || 14));
@@ -932,11 +940,12 @@ function setupAuto() {
   clearInterval(autoTimer);
   if (cfg.auto > 0) autoTimer = setInterval(() => { if (!document.hidden || cfg.notify) refresh(); }, cfg.auto * 60000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden && cfg.token && !loading) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ready() && !loading) refresh(); });
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 render(); setupAuto();
-if (cfg.token) refresh(); else openSettings();
+if (PROXY) { const t = $('#sToken'); t.style.display = 'none'; t.previousElementSibling.style.display = 'none'; t.nextElementSibling.textContent = '맥미니 서버 모드: 슬랙 토큰은 서버에만 있습니다.'; }
+if (ready()) refresh(); else openSettings();
 }
 </script>
 </body>
