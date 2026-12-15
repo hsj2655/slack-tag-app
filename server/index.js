@@ -35,6 +35,7 @@ const cfg = {
   emoji: (process.env.CONFIRM_EMOJI || '').replace(/^:|:$/g, ''),
   poll: Math.max(30, parseInt(process.env.POLL_SECONDS || '60', 10) || 60),
   days: Math.min(60, Math.max(1, parseInt(process.env.WINDOW_DAYS || '14', 10) || 14)),
+  sendCards: process.env.SEND_CARDS !== 'false',
   sendCc: process.env.SEND_CC !== 'false',
   sendGroup: process.env.SEND_GROUP !== 'false',
   dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
@@ -656,6 +657,7 @@ async function poll() {
       for (const it of fresh) {
         if (sync && st(sync, it.key) && st(sync, it.key).s === 'done') continue;
         if (mine[it.key]) continue; // 이미 슬랙에서 이모지를 단 메시지는 카드를 보내지 않음
+        if (!cfg.sendCards) continue;
         if ((it.kind === 'cc' && !cfg.sendCc) || (it.kind === 'group' && !cfg.sendGroup)) continue;
         if (parseFloat(it.ts) <= local.lastTs - 300) continue;
         await sendCard(it);
