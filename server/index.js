@@ -498,7 +498,7 @@ async function doAction(how, key, notifyCh, notifyTs) {
       await editSync((s, now) => { s.state[key] = { s: 'done', how, at: now }; });
       await markCard(key, HOW_LABEL[how] + (how === 'confirm' ? ' (:' + cfg.emoji + ':)' : '') + ' · ' + nowHM());
     } else if (how === 'pass') {
-      await editSync((s, now) => { s.state[key] = { s: 'done', how: 'pass', at: now }; if (s.proj[key] && s.proj[key].p) s.proj[key] = { p: '', at: now }; delete s.keep[key]; });
+      await editSync((s, now) => { s.state[key] = { s: 'done', how: 'pass', at: now }; if (!(s.proj[key] && s.proj[key].p)) delete s.keep[key]; });
       await markCard(key, '패스 · ' + nowHM());
       items.delete(key); // 패스한 메시지는 메모리에서도 지움
     } else if (how === 'todo') {
@@ -695,11 +695,10 @@ async function poll() {
         }
       } catch (e) { log('자동 처리 기록 오류:', slackErr(e)); }
     }
-    // 웹 앱·슬랙에서 처리한 건 카드에 표시, 패스한 건 메모리에서 지움
+    // 웹 앱·슬랙에서 처리한 건 카드에 표시 (패스도 처리 완료 기록으로 남김)
     if (sync) for (const [key, v] of Object.entries(sync.state)) {
       if (v.s !== 'done') continue;
       if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + (v.emo && v.emo !== '?' ? ' (:' + v.emo + ':)' : '') + (v.auto ? ' (슬랙에서)' : ' (웹 앱에서)'));
-      if (v.how === 'pass') items.delete(key);
     }
     // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
     const cut = now - (Math.max(cfg.days, 14) + 3) * 86400;

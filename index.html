@@ -226,11 +226,10 @@ let tab = 'proj', curProj = null, autoTimer = null, loading = false;
 
 const $ = s => document.querySelector(s);
 const isPass = k => { const v = st(k); return !!(v && v.s === 'done' && v.how === 'pass'); };
-// 기기에 남기는 데이터 최소화: 처리 완료 항목은 메시지 내용을 저장하지 않고, 패스 항목은 아예 남기지 않음
+// 기기에 남기는 데이터 최소화: 처리 완료(패스 포함) 항목은 메시지 내용 없이 기록만 남김
 const saveLocal = () => {
   const slim = {};
   for (const [k, it] of Object.entries(items)) {
-    if (isPass(k)) continue;
     slim[k] = st(k) && st(k).s === 'done' ? { ...it, text: '' } : it;
   }
   LS.set('sync', sync); LS.set('items', slim); LS.set('users', userCache); LS.set('handles', userHandle);
@@ -348,7 +347,7 @@ async function pullSync() {
       if (!cursor) break;
     }
     LS.set('legacyMerged', true);
-    if (merged) { for (const k of Object.keys(items)) if (isPass(k)) delete items[k]; schedulePush(); }
+    if (merged) schedulePush();
   }
 }
 // 동기화 메시지 하나(본 메시지 + 스레드 조각)를 읽어 JSON 문자열로 돌려줌
@@ -647,7 +646,6 @@ async function refresh(full = false) {
           const key = x.channel.id + ':' + x.ts;
           if (seen.has(key) || x.user === me.id) continue;
           seen.add(key);
-          if (isPass(key)) continue;
           if (items[key] && lastTs) continue; // 이미 받은 메시지는 다시 읽지 않음
           if (!items[key]) fresh.push(key);
           items[key] = { key, channel: x.channel.id, channelName: x.channel.name || '', isIm: !!x.channel.is_im, ts: x.ts, user: x.user || '', username: x.username || '', text: x.text || '', permalink: x.permalink || '' };
@@ -658,7 +656,6 @@ async function refresh(full = false) {
     LS.set('lastTs', maxTs);
     // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
     for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, text: '', ...v };
-    for (const k of Object.keys(items)) if (isPass(k)) delete items[k];
     // 내용 없이 동기화된 항목(다른 기기에서 추가한 할 일·프로젝트·링크)은 슬랙에서 내용을 다시 불러옴
     for (const k of Object.keys(items).filter(k => !items[k].text && !(st(k) && st(k).s === 'done')).slice(0, 30)) {
       try { const m = await fetchMessage(items[k].channel, items[k].ts); items[k].text = m.text || ''; if (!items[k].user) items[k].user = m.user || ''; } catch {}
@@ -724,9 +721,8 @@ async function act(key, how, card) {
     } else if (how === 'pass') {
       const backup = { item: items[key], state: sync.state[key], proj: sync.proj[key] };
       sync.state[key] = { s: 'done', how: 'pass', at: now };
-      if (projOf(key)) sync.proj[key] = { p: '', at: now };
-      delete items[key]; delete sync.keep[key];
-      toast('패스: 앱에서 삭제했습니다', 5000, '되돌리기', () => {
+      delete sync.keep[key];
+      toast('패스: 처리 완료로 옮겼습니다', 5000, '되돌리기', () => {
         const t = Date.now();
         items[key] = backup.item;
         sync.state[key] = backup.state ? { ...backup.state, at: t } : { s: 'none', at: t };
