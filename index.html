@@ -226,11 +226,11 @@ let tab = 'proj', curProj = null, autoTimer = null, loading = false;
 
 const $ = s => document.querySelector(s);
 const isPass = k => { const v = st(k); return !!(v && v.s === 'done' && v.how === 'pass'); };
-// 기기에 남기는 데이터 최소화: 처리 완료(패스 포함) 항목은 메시지 내용 없이 기록만 남김
+// 기기에 남기는 데이터 최소화: 처리 완료(패스 포함) 항목은 메시지 내용 없이 기록만 남김 (프로젝트에 넣은 메시지는 본문 유지)
 const saveLocal = () => {
   const slim = {};
   for (const [k, it] of Object.entries(items)) {
-    slim[k] = st(k) && st(k).s === 'done' ? { ...it, text: '' } : it;
+    slim[k] = st(k) && st(k).s === 'done' && !projOf(k) ? { ...it, text: '' } : it;
   }
   LS.set('sync', sync); LS.set('items', slim); LS.set('users', userCache); LS.set('handles', userHandle);
 };
@@ -657,7 +657,7 @@ async function refresh(full = false) {
     // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
     for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, text: '', ...v };
     // 내용 없이 동기화된 항목(다른 기기에서 추가한 할 일·프로젝트·링크)은 슬랙에서 내용을 다시 불러옴
-    for (const k of Object.keys(items).filter(k => !items[k].text && !(st(k) && st(k).s === 'done')).slice(0, 30)) {
+    for (const k of Object.keys(items).filter(k => !items[k].text && (projOf(k) || !(st(k) && st(k).s === 'done'))).slice(0, 30)) {
       try { const m = await fetchMessage(items[k].channel, items[k].ts); items[k].text = m.text || ''; if (!items[k].user) items[k].user = m.user || ''; } catch {}
     }
     for (const k of Object.keys(items)) { items[k].cc = isCC(items[k].text); items[k].grp = !mentionsMe(items[k].text) && mentionsGroup(items[k].text); }
