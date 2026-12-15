@@ -1,14 +1,17 @@
-// 슬랙 태그 관리 버튼 서버
-// - 1분마다 나를 태그한 새 메시지를 찾아 '태그 관리' 앱 대화창으로 버튼 카드를 보냅니다.
-// - 버튼을 누르면 내 계정(사용자 토큰)으로 리액션을 달고, 웹 앱과 같은 동기화 데이터에 처리 상태를 기록합니다.
+// 슬랙 태그 관리 서버 (소켓 모드)
+// - 슬랙 '태그 관리' 앱 하나로 모든 걸 처리합니다.
+//   · 메시지 탭: 새 태그가 오면 버튼 카드(✅ 컨펌 · 👀 읽음 · 패스 · 📌 할 일)
+//   · 홈 탭: 프로젝트별 AI 현황 보고, 처리 안 한 요청·그룹·cc·할 일 목록, 프로젝트 만들기·지정, Claude 요청
+// - 버튼은 내 계정(사용자 토큰)으로 리액션을 달고, 웹 앱과 같은 동기화 데이터에 처리 상태를 기록합니다.
 // - 소켓 모드라 공유기 포트 열기·도메인이 필요 없습니다. 외부로 나가는 연결은 slack.com 뿐입니다.
+// - 메시지 내용은 디스크에 저장하지 않습니다(메모리에만). data/state.json 에는 메시지 번호와 카드 위치만 남습니다.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const { App, LogLevel } = require('@slack/bolt');
 const { WebClient } = require('@slack/web-api');
 
-// ---------- 설정 ----------
+// ================= 설정 =================
 loadDotEnv(path.join(__dirname, '.env'));
 const cfg = {
   appToken: process.env.SLACK_APP_TOKEN || '',
@@ -16,6 +19,7 @@ const cfg = {
   userToken: process.env.SLACK_USER_TOKEN || '',
   emoji: (process.env.CONFIRM_EMOJI || '').replace(/^:|:$/g, ''),
   poll: Math.max(30, parseInt(process.env.POLL_SECONDS || '60', 10) || 60),
+  days: Math.min(60, Math.max(1, parseInt(process.env.WINDOW_DAYS || '14', 10) || 14)),
   sendCc: process.env.SEND_CC !== 'false',
   sendGroup: process.env.SEND_GROUP !== 'false',
   dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
@@ -25,18 +29,18 @@ if (!/^xapp-/.test(cfg.appToken)) missing.push('SLACK_APP_TOKEN (xapp-…)');
 if (!/^xoxb-/.test(cfg.botToken)) missing.push('SLACK_BOT_TOKEN (xoxb-…)');
 if (!/^xoxp-/.test(cfg.userToken)) missing.push('SLACK_USER_TOKEN (xoxp-…)');
 if (!cfg.emoji) missing.push('CONFIRM_EMOJI');
-if (missing.length) { console.error('[설정 오류] .env 에 다음 값을 넣어주세요: ' + missing.join(', ')); process.exit(1); }
+if (missing.length && require.main === module) { console.error('[설정 오류] .env 에 다음 값을 넣어주세요: ' + missing.join(', ')); process.exit(1); }
 
 function loadDotEnv(file) {
   try {
     for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-      const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/);
+      const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
       if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
     }
   } catch { /* .env 없으면 환경변수 사용 */ }
 }
 
-// ---------- 로컬 상태 (메시지 내용은 저장하지 않음: 키와 카드 위치만) ----------
+// ================= 로컬 상태 =================
 fs.mkdirSync(cfg.dataDir, { recursive: true });
 const STATE_FILE = path.join(cfg.dataDir, 'state.json');
 let local = { lastTs: 0, cards: {} }; // cards: key -> { ch, ts, at, final }
@@ -49,30 +53,55 @@ function saveLocal() {
 }
 
 const log = (...a) => console.log(new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' }), ...a);
+const slackErr = e => (e && e.data && e.data.error) || (e && e.message) || String(e);
 const user = new WebClient(cfg.userToken, { logLevel: LogLevel.ERROR });
 const app = new App({ token: cfg.botToken, appToken: cfg.appToken, socketMode: true, logLevel: LogLevel.WARN });
 
-let me = null, groups = [], groupsAt = 0, botDm = null, selfDm = null;
+let me = null, botUserId = null, botDm = null, selfDm = null, reqDm = null;
+let groups = [], groupsAt = 0;
 const names = {};
+const items = new Map(); // key -> 메시지 정보 (메모리에만)
 
-// ---------- 웹 앱과 공유하는 동기화 데이터 ('나에게 보내기' 대화방 메시지 1개) ----------
+// ================= 동기화 데이터 ('나에게 보내기' 대화방 메시지 1개, 웹 앱과 공유) =================
 const SYNC_HEAD = '🗂 슬랙 태그 관리 앱 동기화 데이터 (지우지 마세요)';
-const decodeEnt = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-let syncMsgTs = null;
-async function pullSync() {
+const REPORT_HEAD = '📊 프로젝트 현황 보고';
+const decodeEnt = s => String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+let syncMsgTs = null, report = null;
+
+async function readSelfDm() {
   if (!selfDm) selfDm = (await user.conversations.open({ users: me.id })).channel.id;
-  let msg = null, cursor;
-  for (let i = 0; i < 5 && !msg; i++) {
+  let syncMsg = null, reportMsg = null, cursor;
+  for (let i = 0; i < 5 && !(syncMsg && reportMsg); i++) {
     const j = await user.conversations.history({ channel: selfDm, limit: 200, cursor });
-    msg = (j.messages || []).find(m => m.user === me.id && (m.text || '').startsWith(SYNC_HEAD)) || null;
+    for (const m of j.messages || []) {
+      const t = m.text || '';
+      if (!syncMsg && m.user === me.id && t.startsWith(SYNC_HEAD)) syncMsg = m;
+      if (!reportMsg && t.replace(/^\*+/, '').startsWith(REPORT_HEAD)) reportMsg = m;
+    }
     cursor = j.response_metadata && j.response_metadata.next_cursor;
     if (!cursor) break;
   }
-  syncMsgTs = msg ? msg.ts : null;
+  return { syncMsg, reportMsg };
+}
+function parseReport(msg) {
+  if (!msg) return null;
+  const sections = {}; let cur = null;
+  for (const line of msg.text.split('\n')) {
+    const m = line.replace(/^[*>\s]+/, '').match(/^■\s*(.+?)\s*\**$/);
+    if (m) { cur = decodeEnt(m[1]).trim(); sections[cur] = []; continue; }
+    if (cur && !/다음을 사용하여 보냄/.test(line)) sections[cur].push(line);
+  }
+  for (const k in sections) sections[k] = sections[k].join('\n').trim();
+  return { at: parseFloat(msg.ts) * 1000, sections };
+}
+async function pullSync() {
+  const { syncMsg, reportMsg } = await readSelfDm();
+  report = parseReport(reportMsg);
+  syncMsgTs = syncMsg ? syncMsg.ts : null;
   const empty = { state: {}, proj: {}, projects: {}, keep: {} };
-  if (!msg) return empty;
+  if (!syncMsg) return empty;
   try {
-    const raw = decodeEnt(msg.text).slice(SYNC_HEAD.length).replace(/^\s*```/, '').replace(/```\s*$/, '');
+    const raw = decodeEnt(syncMsg.text).slice(SYNC_HEAD.length).replace(/^\s*```/, '').replace(/```\s*$/, '');
     return Object.assign(empty, JSON.parse(raw));
   } catch { log('동기화 데이터를 읽지 못했습니다'); return null; }
 }
@@ -85,16 +114,25 @@ async function pushSync(sync) {
   const j = await user.chat.postMessage({ channel: selfDm, text, unfurl_links: false });
   syncMsgTs = j.ts;
 }
-async function setState(key, value, keepInfo) {
-  const sync = await pullSync();
-  if (!sync) throw new Error('sync_unreadable'); // 읽지 못하면 덮어쓰지 않음
-  sync.state[key] = { ...value, at: Date.now() };
-  if (keepInfo && value.s === 'todo') sync.keep[key] = { ...keepInfo, at: Date.now() };
-  await pushSync(sync);
+// 동기화 데이터를 읽고 → 고치고 → 저장 (읽기 실패 시 덮어쓰지 않음)
+let syncLock = Promise.resolve();
+function editSync(fn) {
+  const run = syncLock.then(async () => {
+    const sync = await pullSync();
+    if (!sync) throw new Error('sync_unreadable');
+    fn(sync, Date.now());
+    await pushSync(sync);
+    return sync;
+  });
+  syncLock = run.catch(() => {});
+  return run;
 }
-const slackErr = e => (e && e.data && e.data.error) || (e && e.message) || String(e);
+const keepInfo = it => it ? { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, permalink: it.permalink, cc: it.kind === 'cc' } : null;
+const st = (sync, k) => { const v = sync && sync.state[k]; return v && v.s !== 'none' ? v : null; };
+const projOf = (sync, k) => { const v = sync && sync.proj[k]; return v && v.p ? v.p : ''; };
+const projList = sync => Object.entries((sync && sync.projects) || {}).filter(([, v]) => !v.del).map(([id, v]) => ({ id, name: v.name, at: v.at })).sort((a, b) => a.at - b.at);
 
-// ---------- 분류 (웹 앱과 같은 규칙) ----------
+// ================= 분류 (웹 앱과 같은 규칙) =================
 const CC_RE = /(?:^|[^a-z0-9])\.?c\.?c(?![a-z0-9])|참조/i;
 const myTokens = () => ['<@' + me.id, ...groups.flatMap(g => ['<!subteam^' + g.id, '<@' + g.id])];
 const mentionsMe = t => (t || '').includes('<@' + me.id);
@@ -110,14 +148,15 @@ function isCC(text) {
   }
   return found;
 }
+const kindOf = text => !mentionsMe(text) && mentionsGroup(text) ? 'group' : isCC(text) ? 'cc' : 'direct';
 
 async function loadGroups() {
   if (Date.now() - groupsAt < 6 * 3600000) return;
+  groupsAt = Date.now();
   try {
     const j = await user.usergroups.list({ include_users: true });
     groups = (j.usergroups || []).filter(g => (g.users || []).includes(me.id)).map(g => ({ id: g.id, handle: g.handle }));
-    groupsAt = Date.now();
-  } catch (e) { log('그룹 목록을 가져오지 못했습니다 (usergroups:read 권한 확인):', slackErr(e)); groupsAt = Date.now(); }
+  } catch (e) { log('그룹 목록을 가져오지 못했습니다 (usergroups:read 권한 확인):', slackErr(e)); }
 }
 async function nameOf(uid) {
   if (!uid) return '';
@@ -127,135 +166,386 @@ async function nameOf(uid) {
   return names[uid];
 }
 
-// ---------- 카드 ----------
+// ================= 메시지 수집 =================
+async function search(sinceTs) {
+  const d = new Date((sinceTs - 86400) * 1000);
+  const after = d.toISOString().slice(0, 10);
+  const queries = ['<@' + me.id + '> after:' + after, ...groups.map(g => '<!subteam^' + g.id + '> after:' + after)];
+  const found = []; let maxTs = 0;
+  for (const q of queries) {
+    for (let page = 1; page <= 5; page++) {
+      const j = await user.search.messages({ query: q, count: 100, page, sort: 'timestamp', sort_dir: 'desc' });
+      const m = j.messages || {};
+      let reached = false;
+      for (const x of m.matches || []) {
+        const ts = parseFloat(x.ts);
+        if (ts < sinceTs) { reached = true; break; }
+        maxTs = Math.max(maxTs, ts);
+        if (!x.channel || x.user === me.id) continue;
+        if (!q.startsWith('<@') && !mentionsMe(x.text) && !mentionsGroup(x.text)) continue;
+        const key = x.channel.id + ':' + x.ts;
+        if (found.some(f => f.key === key)) continue;
+        found.push({ key, kind: kindOf(x.text), channel: x.channel.id, channelName: x.channel.name || '', isIm: !!x.channel.is_im, ts: x.ts, user: x.user || '', username: x.username || '', text: x.text || '', permalink: x.permalink || '' });
+      }
+      if (reached || !m.paging || page >= m.paging.pages) break;
+    }
+  }
+  for (const it of found) { it.who = (await nameOf(it.user)) || it.username || '알 수 없음'; it.where = it.isIm ? 'DM' : '#' + it.channelName; }
+  return { found, maxTs };
+}
+// 링크로만 알고 있는 항목(할 일·프로젝트에 묶인 오래된 메시지) 내용 채우기
+async function fillFromKeep(sync) {
+  for (const [key, v] of Object.entries((sync && sync.keep) || {})) {
+    if (items.has(key)) continue;
+    const it = { key, channel: v.channel, channelName: v.channelName || '', isIm: !!v.isIm, ts: v.ts, user: v.user || '', username: v.username || '', permalink: v.permalink || '', text: '' };
+    try { const j = await user.reactions.get({ channel: v.channel, timestamp: v.ts, full: true }); it.text = (j.message && j.message.text) || ''; if (!it.user) it.user = (j.message && j.message.user) || ''; } catch {}
+    it.kind = it.text ? kindOf(it.text) : (v.cc ? 'cc' : 'direct');
+    it.who = (await nameOf(it.user)) || it.username || '알 수 없음'; it.where = it.isIm ? 'DM' : '#' + it.channelName;
+    items.set(key, it);
+  }
+}
+
+// ================= 카드 (메시지 탭) =================
 const fmtTime = ts => new Date(parseFloat(ts) * 1000).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const nowHM = () => new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' });
+const KIND = { direct: '🔔 요청', group: '👥 그룹 태그', cc: '📎 참조(cc)' };
+const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; };
 function cardBlocks(it, status) {
-  const label = it.kind === 'group' ? '👥 그룹 태그' : it.kind === 'cc' ? '📎 참조(cc)' : '🔔 요청';
-  const body = (it.text || '(내용 없음)').slice(0, 2500);
-  const val = JSON.stringify({ c: it.channel, t: it.ts, p: it.permalink, n: it.channelName, u: it.user, k: it.kind });
   const blocks = [
-    { type: 'context', elements: [{ type: 'mrkdwn', text: label + ' · *' + it.who + '* · ' + it.where + ' · ' + fmtTime(it.ts) }] },
-    { type: 'section', text: { type: 'mrkdwn', text: body } },
+    { type: 'context', elements: [{ type: 'mrkdwn', text: KIND[it.kind] + ' · *' + it.who + '* · ' + it.where + ' · ' + fmtTime(it.ts) }] },
+    { type: 'section', text: { type: 'mrkdwn', text: clip(it.text || '(내용 없음)', 2500) } },
   ];
   if (it.permalink) blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '<' + it.permalink + '|원문 보기 ↗>' }] });
   if (status) blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: status }] });
-  if (!status || status.startsWith('📌')) {
-    const btns = [
-      { type: 'button', action_id: 'stm_confirm', text: { type: 'plain_text', text: '✅ 컨펌' }, style: 'primary', value: val },
-      { type: 'button', action_id: 'stm_read', text: { type: 'plain_text', text: '👀 읽음' }, value: val },
-      { type: 'button', action_id: 'stm_pass', text: { type: 'plain_text', text: '패스' }, value: val },
-    ];
-    if (!status) btns.push({ type: 'button', action_id: 'stm_todo', text: { type: 'plain_text', text: '📌 할 일' }, value: val });
-    blocks.push({ type: 'actions', elements: btns });
-  }
+  if (!status || status.startsWith('📌')) blocks.push({ type: 'actions', elements: buttons(it.key, !status) });
   return blocks;
 }
+function buttons(key, withTodo) {
+  const b = [
+    { type: 'button', action_id: 'stm_confirm', text: { type: 'plain_text', text: '✅ 컨펌' }, style: 'primary', value: key },
+    { type: 'button', action_id: 'stm_read', text: { type: 'plain_text', text: '👀 읽음' }, value: key },
+    { type: 'button', action_id: 'stm_pass', text: { type: 'plain_text', text: '패스' }, value: key },
+  ];
+  if (withTodo) b.push({ type: 'button', action_id: 'stm_todo', text: { type: 'plain_text', text: '📌 할 일' }, value: key });
+  b.push({ type: 'overflow', action_id: 'stm_more', options: [
+    { text: { type: 'plain_text', text: '📁 프로젝트 지정' }, value: 'assign|' + key },
+    { text: { type: 'plain_text', text: '🤖 Claude에게 요청' }, value: 'ask|' + key },
+  ] });
+  return b;
+}
+async function sendCard(it) {
+  const j = await app.client.chat.postMessage({ channel: botDm, text: it.who + ': ' + clip(it.text, 100), blocks: cardBlocks(it), unfurl_links: false, unfurl_media: false });
+  local.cards[it.key] = { ch: j.channel, ts: j.ts, at: Date.now() };
+}
+async function markCard(key, status) {
+  const c = local.cards[key]; if (!c || c.final) return;
+  const it = items.get(key);
+  try {
+    if (status.startsWith('패스')) {
+      await app.client.chat.update({ channel: c.ch, ts: c.ts, text: '패스한 메시지', blocks: [{ type: 'context', elements: [{ type: 'mrkdwn', text: status + ' (내용 삭제됨)' }] }] });
+    } else if (it) {
+      await app.client.chat.update({ channel: c.ch, ts: c.ts, text: it.who + ': ' + clip(it.text, 100), blocks: cardBlocks(it, status) });
+    } else {
+      await app.client.chat.update({ channel: c.ch, ts: c.ts, text: status, blocks: [{ type: 'context', elements: [{ type: 'mrkdwn', text: status }] }] });
+    }
+    c.final = !status.startsWith('📌'); saveLocal();
+  } catch (e) { log('카드 갱신 오류:', slackErr(e)); }
+}
 
-// ---------- 새 태그 확인 ----------
-let polling = false;
+// ================= 홈 탭 =================
+function rowBlock(it, sync) {
+  const pj = projList(sync).find(p => p.id === projOf(sync, it.key));
+  const s = st(sync, it.key);
+  const tags = [KIND[it.kind]];
+  if (s && s.s === 'todo') tags.push('📌 할 일');
+  if (pj) tags.push('📁 ' + pj.name);
+  const head = '*' + it.who + '* · ' + it.where + ' · ' + fmtTime(it.ts) + (it.permalink ? ' · <' + it.permalink + '|원문>' : '');
+  const body = it.text ? '\n' + clip(it.text.replace(/\n+/g, ' '), 220) : '';
+  return {
+    type: 'section', block_id: 'row|' + it.key,
+    text: { type: 'mrkdwn', text: clip(head + '\n_' + tags.join(' · ') + '_' + body, 2900) },
+    accessory: { type: 'overflow', action_id: 'stm_row', options: [
+      { text: { type: 'plain_text', text: '✅ 컨펌' }, value: 'confirm|' + it.key },
+      { text: { type: 'plain_text', text: '👀 읽음' }, value: 'read|' + it.key },
+      { text: { type: 'plain_text', text: '패스' }, value: 'pass|' + it.key },
+      s && s.s === 'todo' ? { text: { type: 'plain_text', text: '할 일 해제' }, value: 'untodo|' + it.key } : { text: { type: 'plain_text', text: '📌 할 일' }, value: 'todo|' + it.key },
+      { text: { type: 'plain_text', text: '📁 프로젝트 지정' }, value: 'assign|' + it.key },
+      { text: { type: 'plain_text', text: '🤖 Claude에게 요청' }, value: 'ask|' + it.key },
+    ] },
+  };
+}
+async function homeView() {
+  const sync = await pullSync().catch(() => null);
+  if (sync) await fillFromKeep(sync).catch(() => {});
+  const projects = projList(sync);
+  const all = [...items.values()].filter(it => !(st(sync, it.key) && st(sync, it.key).s === 'done')).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
+  const bucket = it => { const s = st(sync, it.key); return s && s.s === 'todo' ? 'todo' : it.kind; };
+  const lists = { direct: [], group: [], cc: [], todo: [] };
+  for (const it of all) lists[bucket(it)].push(it);
+  const B = [];
+  const upd = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  B.push({ type: 'header', text: { type: 'plain_text', text: '슬랙 태그 관리' } });
+  B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '요청 *' + lists.direct.length + '* · 그룹 *' + lists.group.length + '* · cc *' + lists.cc.length + '* · 할 일 *' + lists.todo.length + '* · ' + upd + ' 기준' + (sync ? '' : ' · ⚠️ 동기화 데이터를 읽지 못함') }] });
+  B.push({ type: 'actions', elements: [
+    { type: 'button', action_id: 'stm_refresh', text: { type: 'plain_text', text: '🔄 새로고침' } },
+    { type: 'button', action_id: 'stm_newproj', text: { type: 'plain_text', text: '+ 프로젝트' } },
+    { type: 'button', action_id: 'stm_ask_free', text: { type: 'plain_text', text: '🤖 Claude에게 요청' } },
+  ] });
+
+  // 프로젝트 (메인)
+  B.push({ type: 'header', text: { type: 'plain_text', text: '📁 프로젝트' } });
+  if (!projects.length) B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '아직 프로젝트가 없습니다. *+ 프로젝트*로 만들고, 아래 목록의 ⋯ 메뉴에서 *프로젝트 지정*을 고르면 묶입니다.' }] });
+  for (const p of projects) {
+    const mine = [...items.values()].filter(it => projOf(sync, it.key) === p.id).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
+    const open = mine.filter(it => !(st(sync, it.key) && st(sync, it.key).s === 'done'));
+    B.push({ type: 'divider' });
+    B.push({ type: 'section', text: { type: 'mrkdwn', text: '*' + p.name + '*  ·  처리 안 함 ' + open.length + ' / 전체 ' + mine.length },
+      accessory: { type: 'overflow', action_id: 'stm_projmenu', options: [
+        { text: { type: 'plain_text', text: '🤖 이 프로젝트 Claude 요청' }, value: 'ask|' + p.id },
+        { text: { type: 'plain_text', text: '✏️ 이름 바꾸기' }, value: 'rename|' + p.id },
+        { text: { type: 'plain_text', text: '🗑 프로젝트 삭제' }, value: 'delete|' + p.id },
+      ] } });
+    const rep = report && report.sections[p.name];
+    const when = report ? new Date(report.at).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+    B.push({ type: 'section', text: { type: 'mrkdwn', text: rep ? '🤖 *AI 현황 보고* (' + when + ')\n' + clip(rep, 2600) : '🤖 _아직 AI 현황 보고가 없습니다. 평일 10:42, 16:42에 자동으로 보고합니다._' } });
+    for (const it of open.slice(0, 5)) B.push(rowBlock(it, sync));
+    if (open.length > 5) B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '외 ' + (open.length - 5) + '건' }] });
+  }
+
+  const section = (title, list, max) => {
+    B.push({ type: 'header', text: { type: 'plain_text', text: title + ' ' + list.length } });
+    if (!list.length) { B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '없음' }] }); return; }
+    for (const it of list.slice(0, max)) B.push(rowBlock(it, sync));
+    if (list.length > max) B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '외 ' + (list.length - max) + '건 (메시지 탭 카드 또는 웹 앱에서 확인)' }] });
+  };
+  section('🔔 요청', lists.direct, 12);
+  section('📌 할 일', lists.todo, 10);
+  section('👥 그룹 태그', lists.group, 8);
+  section('📎 참조(cc)', lists.cc, 8);
+
+  // 슬랙 홈 탭은 최대 100블록
+  if (B.length > 100) { B.length = 99; B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '항목이 많아 일부만 표시했습니다.' }] }); }
+  return { type: 'home', blocks: B };
+}
+let homeTimer = null;
+function publishHome(delay = 500) {
+  clearTimeout(homeTimer);
+  homeTimer = setTimeout(async () => {
+    try { await app.client.views.publish({ user_id: me.id, view: await homeView() }); }
+    catch (e) { log('홈 탭 갱신 오류:', slackErr(e)); }
+  }, delay);
+}
+app.event('app_home_opened', async ({ event }) => { if (event.tab === 'home' && event.user === me.id) publishHome(0); });
+
+// ================= 처리 =================
+const HOW_LABEL = { confirm: '✅ 컨펌 완료', read: '👀 읽음 표시 완료', pass: '패스' };
+async function doAction(how, key, notifyCh, notifyTs) {
+  const it = items.get(key);
+  const [channel, ts] = key.split(':');
+  try {
+    if (how === 'confirm' || how === 'read') {
+      try { await user.reactions.add({ channel, timestamp: ts, name: how === 'confirm' ? cfg.emoji : 'eyes' }); }
+      catch (e) { if (slackErr(e) !== 'already_reacted') throw e; }
+      await editSync((s, now) => { s.state[key] = { s: 'done', how, at: now }; });
+      await markCard(key, HOW_LABEL[how] + (how === 'confirm' ? ' (:' + cfg.emoji + ':)' : '') + ' · ' + nowHM());
+    } else if (how === 'pass') {
+      await editSync((s, now) => { s.state[key] = { s: 'done', how: 'pass', at: now }; if (s.proj[key] && s.proj[key].p) s.proj[key] = { p: '', at: now }; delete s.keep[key]; });
+      await markCard(key, '패스 · ' + nowHM());
+      items.delete(key); // 패스한 메시지는 메모리에서도 지움
+    } else if (how === 'todo') {
+      await editSync((s, now) => { s.state[key] = { s: 'todo', at: now }; if (it) s.keep[key] = { ...keepInfo(it), at: now }; });
+      await markCard(key, '📌 할 일로 옮김 · ' + nowHM());
+    } else if (how === 'untodo') {
+      await editSync((s, now) => { s.state[key] = { s: 'none', at: now }; });
+    }
+  } catch (e) {
+    const err = slackErr(e);
+    const msg = err === 'invalid_name' ? '이모지 ":' + cfg.emoji + ':"를 찾을 수 없습니다. .env 의 CONFIRM_EMOJI 를 확인해주세요.'
+      : err === 'sync_unreadable' ? '동기화 데이터를 읽지 못해 상태 기록을 멈췄습니다.' : '처리하지 못했습니다: ' + err;
+    log('처리 오류:', how, err);
+    await app.client.chat.postMessage({ channel: notifyCh || botDm, thread_ts: notifyTs, text: '⚠️ ' + msg }).catch(() => {});
+  }
+  publishHome();
+}
+
+// 카드 버튼
+app.action(/^stm_(confirm|read|pass|todo)$/, async ({ ack, body, action }) => {
+  await ack();
+  const key = action.value;
+  if (body.message) local.cards[key] = Object.assign(local.cards[key] || { at: Date.now() }, { ch: body.channel.id, ts: body.message.ts });
+  await doAction(action.action_id.slice(4), key, body.channel && body.channel.id, body.message && body.message.ts);
+});
+// 카드·홈 탭의 ⋯ 메뉴
+app.action(/^stm_(more|row)$/, async ({ ack, body, action, client }) => {
+  await ack();
+  const v = action.selected_option.value;
+  const i = v.indexOf('|'); const how = v.slice(0, i), key = v.slice(i + 1);
+  if (how === 'assign') return openAssign(client, body.trigger_id, key);
+  if (how === 'ask') return openAsk(client, body.trigger_id, { key });
+  await doAction(how, key, body.channel && body.channel.id, body.message && body.message.ts);
+});
+app.action('stm_refresh', async ({ ack }) => { await ack(); await poll(); publishHome(0); });
+
+// 프로젝트 만들기·이름 변경·삭제
+const textModal = (cb, title, label, initial, meta) => ({
+  type: 'modal', callback_id: cb, private_metadata: meta || '',
+  title: { type: 'plain_text', text: title }, submit: { type: 'plain_text', text: '저장' }, close: { type: 'plain_text', text: '취소' },
+  blocks: [{ type: 'input', block_id: 'b', label: { type: 'plain_text', text: label }, element: { type: 'plain_text_input', action_id: 'v', max_length: 60, ...(initial ? { initial_value: initial } : {}) } }],
+});
+app.action('stm_newproj', async ({ ack, body, client }) => { await ack(); await client.views.open({ trigger_id: body.trigger_id, view: textModal('stm_newproj_v', '새 프로젝트', '프로젝트 이름') }); });
+app.view('stm_newproj_v', async ({ ack, view }) => {
+  await ack();
+  const name = view.state.values.b.v.value.trim(); if (!name) return;
+  const id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  await editSync((s, now) => { s.projects[id] = { name, at: now }; }).catch(e => log('프로젝트 만들기 오류:', slackErr(e)));
+  publishHome();
+});
+app.action('stm_projmenu', async ({ ack, body, action, client }) => {
+  await ack();
+  const [how, pid] = action.selected_option.value.split('|');
+  const sync = await pullSync().catch(() => null);
+  const p = sync && sync.projects[pid]; if (!p) return;
+  if (how === 'ask') return openAsk(client, body.trigger_id, { proj: pid });
+  if (how === 'rename') return client.views.open({ trigger_id: body.trigger_id, view: textModal('stm_rename_v', '이름 바꾸기', '프로젝트 이름', p.name, pid) });
+  if (how === 'delete') return client.views.open({ trigger_id: body.trigger_id, view: {
+    type: 'modal', callback_id: 'stm_delete_v', private_metadata: pid,
+    title: { type: 'plain_text', text: '프로젝트 삭제' }, submit: { type: 'plain_text', text: '삭제' }, close: { type: 'plain_text', text: '취소' },
+    blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*' + p.name + '* 프로젝트를 삭제할까요?\n메시지는 지워지지 않고 프로젝트 묶음만 풀립니다.' } }] } });
+});
+app.view('stm_rename_v', async ({ ack, view }) => {
+  await ack();
+  const name = view.state.values.b.v.value.trim(), pid = view.private_metadata; if (!name) return;
+  await editSync((s, now) => { if (s.projects[pid]) s.projects[pid] = { ...s.projects[pid], name, at: now }; }).catch(e => log('이름 변경 오류:', slackErr(e)));
+  publishHome();
+});
+app.view('stm_delete_v', async ({ ack, view }) => {
+  await ack();
+  const pid = view.private_metadata;
+  await editSync((s, now) => {
+    if (s.projects[pid]) s.projects[pid] = { name: s.projects[pid].name, del: true, at: now };
+    for (const k of Object.keys(s.proj)) if (s.proj[k].p === pid) s.proj[k] = { p: '', at: now };
+  }).catch(e => log('프로젝트 삭제 오류:', slackErr(e)));
+  publishHome();
+});
+
+// 프로젝트 지정
+async function openAssign(client, trigger, key) {
+  const sync = await pullSync().catch(() => null);
+  const projects = projList(sync);
+  const cur = projOf(sync, key);
+  const opts = [{ text: { type: 'plain_text', text: '프로젝트 없음' }, value: '-' }, ...projects.map(p => ({ text: { type: 'plain_text', text: clip(p.name, 70) }, value: p.id }))];
+  const initial = opts.find(o => o.value === (cur || '-'));
+  const it = items.get(key);
+  await client.views.open({ trigger_id: trigger, view: {
+    type: 'modal', callback_id: 'stm_assign_v', private_metadata: key,
+    title: { type: 'plain_text', text: '프로젝트 지정' }, submit: { type: 'plain_text', text: '저장' }, close: { type: 'plain_text', text: '취소' },
+    blocks: [
+      ...(it ? [{ type: 'context', elements: [{ type: 'mrkdwn', text: '*' + it.who + '* · ' + it.where + ' — ' + clip((it.text || '').replace(/\n+/g, ' '), 120) }] }] : []),
+      { type: 'input', block_id: 'p', optional: true, label: { type: 'plain_text', text: '프로젝트' }, element: { type: 'static_select', action_id: 'v', options: opts, ...(initial ? { initial_option: initial } : {}) } },
+      { type: 'input', block_id: 'n', optional: true, label: { type: 'plain_text', text: '또는 새 프로젝트 만들기' }, element: { type: 'plain_text_input', action_id: 'v', max_length: 60, placeholder: { type: 'plain_text', text: '새 프로젝트 이름 (선택)' } } },
+    ] } });
+}
+app.view('stm_assign_v', async ({ ack, view }) => {
+  await ack();
+  const key = view.private_metadata;
+  const sel = view.state.values.p.v.selected_option; const newName = (view.state.values.n.v.value || '').trim();
+  const it = items.get(key);
+  await editSync((s, now) => {
+    let pid = sel && sel.value !== '-' ? sel.value : '';
+    if (newName) { pid = 'p' + now.toString(36) + Math.random().toString(36).slice(2, 5); s.projects[pid] = { name: newName, at: now }; }
+    s.proj[key] = { p: pid, at: now };
+    if (pid && it) s.keep[key] = { ...keepInfo(it), at: now };
+  }).catch(e => log('프로젝트 지정 오류:', slackErr(e)));
+  publishHome();
+});
+
+// Claude 요청 → '태그 관리' 대화창에 내 이름으로 남김 (예약 작업이 매시간 처리)
+app.action('stm_ask_free', async ({ ack, body, client }) => { await ack(); await openAsk(client, body.trigger_id, {}); });
+async function openAsk(client, trigger, target) {
+  const it = target.key && items.get(target.key);
+  let ctx = '일반 요청';
+  if (it) ctx = '관련 메시지: *' + it.who + '* · ' + it.where + ' — ' + clip((it.text || '').replace(/\n+/g, ' '), 100);
+  else if (target.proj) { const s = await pullSync().catch(() => null); const p = s && s.projects[target.proj]; if (p) ctx = '프로젝트: *' + p.name + '*'; }
+  await client.views.open({ trigger_id: trigger, view: {
+    type: 'modal', callback_id: 'stm_ask_v', private_metadata: JSON.stringify(target),
+    title: { type: 'plain_text', text: 'Claude에게 요청' }, submit: { type: 'plain_text', text: '보내기' }, close: { type: 'plain_text', text: '취소' },
+    blocks: [
+      { type: 'context', elements: [{ type: 'mrkdwn', text: ctx }] },
+      { type: 'input', block_id: 'b', label: { type: 'plain_text', text: '요청 내용' }, element: { type: 'plain_text_input', action_id: 'v', multiline: true, placeholder: { type: 'plain_text', text: '예: 누가 뭘 기다리는지 정리해줘 / 답장 초안 써줘' } } },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: '평일 9시~19시 매시 13분에 Claude가 처리해서 이 대화창 스레드로 답합니다. Claude는 다른 사람에게 메시지를 보내지 않고 초안만 드립니다.' }] },
+    ] } });
+}
+const slackEsc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+app.view('stm_ask_v', async ({ ack, view }) => {
+  await ack();
+  const target = JSON.parse(view.private_metadata || '{}');
+  const text = (view.state.values.b.v.value || '').trim(); if (!text) return;
+  try {
+    const sync = await pullSync().catch(() => null);
+    const it = target.key && items.get(target.key);
+    const pid = target.proj || (target.key && projOf(sync, target.key));
+    const p = pid && sync && sync.projects[pid];
+    let body = '*🤖 Claude 요청*\n요청: ' + slackEsc(text);
+    if (p) body += '\n프로젝트: ' + slackEsc(p.name);
+    if (it) body += '\n관련 메시지: ' + (it.permalink ? '<' + it.permalink + '|' + slackEsc(it.where + ' ' + it.who) + '>' : it.key);
+    if (!reqDm) reqDm = (await user.conversations.open({ users: botUserId })).channel.id;
+    await user.chat.postMessage({ channel: reqDm, text: body, unfurl_links: false, unfurl_media: false });
+  } catch (e) { log('Claude 요청 오류:', slackErr(e)); }
+});
+
+// ================= 주기 확인 =================
+let polling = false, firstPoll = true;
 async function poll() {
   if (polling) return; polling = true;
   try {
     await loadGroups();
     const sync = await pullSync().catch(() => null);
     const now = Date.now() / 1000;
-    if (!local.lastTs) { local.lastTs = now; saveLocal(); log('첫 실행: 지금 이후에 오는 태그부터 카드로 보냅니다.'); return; }
-
-    // 웹 앱에서 먼저 처리한 건 카드에 표시
-    if (sync) for (const [key, c] of Object.entries(local.cards)) {
-      const s = sync.state[key];
-      if (!c.final && s && s.s === 'done') {
-        const how = { confirm: '✅ 컨펌', read: '👀 읽음', pass: '패스' }[s.how] || '처리';
-        await updateCard(key, c, how + ' 완료 (웹 앱에서)');
+    if (firstPoll || !local.lastTs) {
+      // 시작할 때: 최근 N일 목록을 메모리에 채움 (카드는 보내지 않음)
+      const { found } = await search(now - cfg.days * 86400);
+      for (const it of found) items.set(it.key, it);
+      if (!local.lastTs) local.lastTs = now;
+      firstPoll = false; saveLocal();
+      log('최근 ' + cfg.days + '일 태그 ' + found.length + '건을 불러왔습니다. 이제부터 오는 태그는 카드로 보냅니다.');
+    } else {
+      const { found, maxTs } = await search(local.lastTs - 300);
+      const fresh = found.filter(it => !items.has(it.key) && !local.cards[it.key]).sort((a, b) => parseFloat(a.ts) - parseFloat(b.ts));
+      for (const it of found) items.set(it.key, it);
+      for (const it of fresh) {
+        if (sync && st(sync, it.key) && st(sync, it.key).s === 'done') continue;
+        if ((it.kind === 'cc' && !cfg.sendCc) || (it.kind === 'group' && !cfg.sendGroup)) continue;
+        if (parseFloat(it.ts) <= local.lastTs - 300) continue;
+        await sendCard(it);
+        log('카드 보냄:', it.kind, it.where);
       }
+      local.lastTs = Math.max(local.lastTs, maxTs); saveLocal();
     }
-
-    const d = new Date((local.lastTs - 86400) * 1000);
-    const after = d.toISOString().slice(0, 10);
-    const queries = ['<@' + me.id + '> after:' + after, ...groups.map(g => '<!subteam^' + g.id + '> after:' + after)];
-    const stop = local.lastTs - 300;
-    let maxTs = local.lastTs; const found = [];
-    for (const q of queries) {
-      const j = await user.search.messages({ query: q, count: 50, sort: 'timestamp', sort_dir: 'desc' });
-      for (const x of (j.messages && j.messages.matches) || []) {
-        const ts = parseFloat(x.ts);
-        if (ts < stop) break;
-        maxTs = Math.max(maxTs, ts);
-        const key = x.channel.id + ':' + x.ts;
-        if (local.cards[key] || found.some(f => f.key === key) || x.user === me.id) continue;
-        if (!q.startsWith('<@') && !mentionsMe(x.text) && !mentionsGroup(x.text)) continue;
-        if (sync && sync.state[key] && sync.state[key].s === 'done') continue;
-        const kind = !mentionsMe(x.text) && mentionsGroup(x.text) ? 'group' : isCC(x.text) ? 'cc' : 'direct';
-        if ((kind === 'cc' && !cfg.sendCc) || (kind === 'group' && !cfg.sendGroup)) continue;
-        found.push({ key, kind, channel: x.channel.id, channelName: x.channel.name || '', ts: x.ts, user: x.user || '', text: x.text || '', permalink: x.permalink || '', isIm: !!x.channel.is_im, username: x.username || '' });
-      }
+    // 웹 앱에서 처리한 건 카드에 표시, 패스한 건 메모리에서 지움
+    if (sync) for (const [key, v] of Object.entries(sync.state)) {
+      if (v.s !== 'done') continue;
+      if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + ' (웹 앱에서)');
+      if (v.how === 'pass') items.delete(key);
     }
-    found.sort((a, b) => parseFloat(a.ts) - parseFloat(b.ts));
-    for (const it of found) {
-      it.who = (await nameOf(it.user)) || it.username || '알 수 없음';
-      it.where = it.isIm ? 'DM' : '#' + it.channelName;
-      const j = await app.client.chat.postMessage({ channel: botDm, text: it.who + ': ' + (it.text || '').slice(0, 100), blocks: cardBlocks(it), unfurl_links: false, unfurl_media: false });
-      local.cards[it.key] = { ch: j.channel, ts: j.ts, at: Date.now() };
-      log('카드 보냄:', it.kind, it.where);
-    }
-    local.lastTs = maxTs; saveLocal();
+    // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
+    const cut = now - Math.max(cfg.days, 30) * 86400;
+    for (const [k, it] of items) if (parseFloat(it.ts) < cut && !(sync && (projOf(sync, k) || (st(sync, k) && st(sync, k).s === 'todo')))) items.delete(k);
+    publishHome(1500);
   } catch (e) { log('확인 중 오류:', slackErr(e)); }
   finally { polling = false; }
 }
 
-async function updateCard(key, c, status, it) {
-  try {
-    if (!it) { // 원래 카드 내용 유지
-      const h = await app.client.conversations.history({ channel: c.ch, latest: c.ts, oldest: c.ts, inclusive: true, limit: 1 });
-      const m = (h.messages || [])[0]; if (!m) return;
-      const blocks = (m.blocks || []).filter(b => b.type !== 'actions');
-      blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: status }] });
-      await app.client.chat.update({ channel: c.ch, ts: c.ts, text: m.text, blocks });
-    } else await app.client.chat.update({ channel: c.ch, ts: c.ts, text: it.who + ': ' + (it.text || '').slice(0, 100), blocks: cardBlocks(it, status) });
-    c.final = !status.startsWith('📌'); saveLocal();
-  } catch (e) { log('카드 갱신 오류:', slackErr(e)); }
-}
-
-// ---------- 버튼 ----------
-app.action(/^stm_(confirm|read|pass|todo)$/, async ({ ack, body, action }) => {
-  await ack();
-  const how = action.action_id.slice(4);
-  const v = JSON.parse(action.value);
-  const key = v.c + ':' + v.t;
-  const card = { ch: body.channel.id, ts: body.message.ts, at: Date.now() };
-  local.cards[key] = Object.assign(local.cards[key] || {}, card);
-  const t = new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit' });
-  try {
-    if (how === 'confirm' || how === 'read') {
-      try { await user.reactions.add({ channel: v.c, timestamp: v.t, name: how === 'confirm' ? cfg.emoji : 'eyes' }); }
-      catch (e) { if (slackErr(e) !== 'already_reacted') throw e; }
-      await setState(key, { s: 'done', how });
-      await updateCard(key, local.cards[key], (how === 'confirm' ? '✅ 컨펌 완료 (:' + cfg.emoji + ':)' : '👀 읽음 표시 완료') + ' · ' + t);
-    } else if (how === 'pass') {
-      await setState(key, { s: 'done', how: 'pass' });
-      // 패스는 카드의 메시지 내용도 지움
-      await app.client.chat.update({ channel: card.ch, ts: card.ts, text: '패스한 메시지', blocks: [{ type: 'context', elements: [{ type: 'mrkdwn', text: '패스 · ' + t + ' (내용 삭제됨)' }] }] });
-      local.cards[key].final = true; saveLocal();
-    } else if (how === 'todo') {
-      await setState(key, { s: 'todo' }, { channel: v.c, channelName: v.n, isIm: v.c.startsWith('D'), ts: v.t, user: v.u, permalink: v.p, cc: v.k === 'cc' });
-      await updateCard(key, local.cards[key], '📌 할 일로 옮김 · ' + t);
-    }
-  } catch (e) {
-    const err = slackErr(e);
-    const msg = err === 'invalid_name' ? '이모지 ":' + cfg.emoji + ':"를 찾을 수 없습니다. .env 의 CONFIRM_EMOJI 를 확인해주세요.'
-      : err === 'sync_unreadable' ? '동기화 데이터를 읽지 못해 상태 기록을 멈췄습니다.' : '처리하지 못했습니다: ' + err;
-    log('버튼 처리 오류:', err);
-    await app.client.chat.postMessage({ channel: card.ch, thread_ts: card.ts, text: '⚠️ ' + msg }).catch(() => {});
-  }
-});
-
-// ---------- 시작 ----------
-(async () => {
+// ================= 시작 =================
+async function main() {
   const a = await user.auth.test();
   me = { id: a.user_id };
+  const b = await app.client.auth.test();
+  botUserId = b.user_id;
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
   await app.start();
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);
-})().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
+}
+if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
+module.exports = { _test: { setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };

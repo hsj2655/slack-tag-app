@@ -4,6 +4,11 @@
 카드의 버튼(✅ 컨펌 · 👀 읽음 · 패스 · 📌 할 일)을 누르면 내 계정으로 처리합니다.
 처리 상태는 웹 앱과 자동으로 맞춰집니다.
 
+슬랙 **태그 관리** 앱의 **홈 탭**에는 이런 것이 보입니다. 휴대폰 슬랙 앱에서도 똑같이 보여서, 휴대폰은 슬랙 하나만 쓰면 됩니다.
+- 📁 프로젝트별 AI 현황 보고와 처리 안 한 메시지 (⋯ 메뉴: Claude 요청, 이름 바꾸기, 삭제)
+- 🔔 요청 · 📌 할 일 · 👥 그룹 태그 · 📎 cc 목록 (각 줄 ⋯ 메뉴: 컨펌, 읽음, 패스, 할 일, 프로젝트 지정, Claude 요청)
+- 위쪽 버튼: 새로고침, + 프로젝트, Claude에게 요청
+
 - 소켓 모드: 서버가 슬랙으로 먼저 연결하므로 공유기 포트 열기·도메인이 필요 없습니다.
 - 외부로 나가는 연결은 slack.com 뿐입니다. 토큰은 이 컴퓨터(또는 NAS)의 `.env` 파일에만 저장됩니다.
 - 메시지 내용은 저장하지 않습니다. `data/state.json`에는 메시지 번호와 카드 위치만 남습니다.
@@ -13,9 +18,12 @@
 
 1. [앱 설정](https://api.slack.com/apps) → 이 앱 → **Socket Mode** → Enable Socket Mode 켜기
    → 토큰 이름에 `socket` 입력 → Generate → 나온 `xapp-…` 값을 복사 (`SLACK_APP_TOKEN`)
-2. **OAuth & Permissions** → Bot Token Scopes에 `chat:write`, `im:write`, `im:history` 가 있는지 확인
-3. 위쪽 노란 띠의 **reinstall your app** → 허용
-4. 같은 화면에서 **Bot User OAuth Token**(`xoxb-…`)과 **User OAuth Token**(`xoxp-…`) 복사
+2. **App Home** → **Home Tab** 켜기
+3. **Event Subscriptions** → 켜기 → Subscribe to bot events에 `app_home_opened` 추가 → 저장
+4. **Interactivity & Shortcuts** → 켜기 (소켓 모드라 주소는 비워도 됩니다)
+5. **OAuth & Permissions** → Bot Token Scopes에 `chat:write`, `im:write`, `im:history` 가 있는지 확인
+6. 위쪽 노란 띠의 **reinstall your app** → 허용
+7. 같은 화면에서 **Bot User OAuth Token**(`xoxb-…`)과 **User OAuth Token**(`xoxp-…`) 복사
 
 ## 2. Windows 데스크탑에서 실행 (테스트용)
 
@@ -41,4 +49,5 @@
 | `[설정 오류]` | `.env`에 토큰 3개와 이모지 이름이 모두 들어갔는지 |
 | `invalid_auth` | 토큰을 잘못 복사했거나 앱을 다시 설치한 뒤 바뀐 토큰인지 |
 | `missing_scope` | 슬랙 앱 권한 추가 후 재설치를 했는지 |
+| 홈 탭이 비어 있음 | App Home에서 Home Tab을 켰는지, `app_home_opened` 이벤트를 추가했는지 |
 | 카드가 안 옴 | 처음 실행 이후에 온 태그만 보냅니다. 다른 사람에게 나를 태그해 달라고 해서 확인 |
