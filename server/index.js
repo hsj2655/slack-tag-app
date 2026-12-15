@@ -426,6 +426,9 @@ async function homeView() {
   section('👥 그룹 태그', lists.group, 8);
   section('📎 참조(cc)', lists.cc, 8);
 
+  // 같은 메시지가 두 곳(예: 프로젝트와 할 일)에 나오면 block_id가 겹쳐 슬랙이 거부하므로 뒤에 번호를 붙임
+  const seen = new Set();
+  for (const b of B) if (b.block_id) { let id = b.block_id, n = 2; while (seen.has(id)) id = b.block_id + '|' + n++; b.block_id = id; seen.add(id); }
   // 슬랙 홈 탭은 최대 100블록
   if (B.length > 100) { B.length = 99; B.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '항목이 많아 일부만 표시했습니다.' }] }); }
   return { type: 'home', blocks: B };
