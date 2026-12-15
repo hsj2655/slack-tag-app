@@ -332,8 +332,12 @@ async function pullSync() {
   LS.set('syncMsg', syncMsg);
   syncParts = {};
   if (!msg) return;
-  const data = await readSyncMsg(channel, msg, syncParts);
-  try { mergeSync(JSON.parse(data)); } catch { console.warn('동기화 데이터 해석 실패'); throw new Error('sync_unreadable'); }
+  let data;
+  try { data = await readSyncMsg(channel, msg, syncParts); } catch (e) { console.warn('동기화 데이터 해석 실패', e); throw new Error(e.message === 'sync_part_missing' ? e.message : 'sync_unreadable'); }
+  mergeSync(data);
+  if (data.salvaged) console.warn('동기화 조각이 겹쳐 읽을 수 있는 항목만 살렸습니다');
+  // 겹친 조각이 있거나 예전 형식이면 한 번 다시 저장해 정리
+  if (data.salvaged || Object.values(syncParts).some(l => l.length > 1) || (/\[1\/\d+/.test(msg.text) && !/v:[a-z0-9]+\]/.test(decodeEnt(msg.text).split('\n')[0]))) schedulePush();
   // 예전에 헤더를 못 찾아 새로 만들어진 동기화 메시지가 여러 개 남아 있으면, 거기 있던 패스·프로젝트 기록도 한 번 합쳐 둠
   if (!LS.get('legacyMerged', false)) {
     let merged = 0, cursor = '';
@@ -341,7 +345,7 @@ async function pullSync() {
       const j = await slack('conversations.history', { channel, limit: 200, ...(cursor ? { cursor } : {}) });
       for (const m of j.messages || []) {
         if (m.ts === msg.ts || m.user !== me.id || !(m.text || '').startsWith(SYNC_HEAD)) continue;
-        try { mergeSync(JSON.parse(await readSyncMsg(channel, m, {}))); merged++; } catch (e) { console.warn('예전 동기화 메시지 해석 실패', m.ts, e); }
+        try { mergeSync(await readSyncMsg(channel, m, {})); merged++; } catch (e) { console.warn('예전 동기화 메시지 해석 실패', m.ts, e); }
       }
       cursor = j.response_metadata && j.response_metadata.next_cursor;
       if (!cursor) break;
@@ -350,31 +354,76 @@ async function pullSync() {
     if (merged) schedulePush();
   }
 }
-// 동기화 메시지 하나(본 메시지 + 스레드 조각)를 읽어 JSON 문자열로 돌려줌
+// 동기화 메시지 하나(본 메시지 + 스레드 조각)를 읽어 데이터로 돌려줌. partTs 에는 조각 번호별 댓글 ts 목록을 채움
 async function readSyncMsg(channel, msg, partTs) {
   const strip = t => decodeEnt(t).replace(/^[^\n]*\n?/, '').replace(/^\s*```/, '').replace(/```\s*$/, '');
   const head = decodeEnt(msg.text).split('\n')[0];
-  const n = parseInt((head.match(/\[1\/(\d+)\]/) || [])[1] || '1', 10);
-  let raw = strip(msg.text);
-  if (n > 1 || msg.reply_count) {
-    const parts = {};
+  const replies = [];
+  if (/\[1\/\d+/.test(head) || msg.reply_count) {
     let cursor = '';
     for (let i = 0; i < 5; i++) {
       const j = await slack('conversations.replies', { channel, ts: msg.ts, limit: 200, ...(cursor ? { cursor } : {}) });
       for (const r of j.messages || []) {
         if (r.ts === msg.ts || r.user !== me.id) continue;
-        const m = decodeEnt(r.text || '').match(/^🗂 동기화 데이터 (\d+)\/(\d+)/);
-        if (m) { partTs[m[1]] = r.ts; parts[m[1]] = strip(r.text); }
+        const h = decodeEnt(r.text || '').split('\n')[0], m = h.match(/^🗂 동기화 데이터 (\d+)\//);
+        if (!m) continue;
+        (partTs[m[1]] = partTs[m[1]] || []).push(r.ts);
+        replies.push({ ts: r.ts, head: h, body: strip(r.text) });
       }
       cursor = j.response_metadata && j.response_metadata.next_cursor;
       if (!cursor) break;
     }
-    for (let k = 2; k <= n; k++) {
-      if (parts[k] == null) throw new Error('sync_part_missing');
-      raw += parts[k];
+  }
+  return assembleSync(head, strip(msg.text), replies);
+}
+// 동기화 조각 조립 (웹 앱·서버 공용 로직)
+// mainBody: 본 메시지 코드블록 내용, head: 본 메시지 첫 줄, replies: [{ts, head, body}] (스레드 순서)
+function assembleSync(head, mainBody, replies) {
+  const n = parseInt((head.match(/\[1\/(\d+)/) || [])[1] || '1', 10);
+  const ver = (head.match(/v:([a-z0-9]+)/) || [])[1] || '';
+  const cand = {};
+  for (const r of replies) {
+    const m = r.head.match(/동기화 데이터 (\d+)\/(\d+)(?:\s+v:([a-z0-9]+))?/);
+    if (!m) continue;
+    (cand[m[1]] = cand[m[1]] || []).push({ ts: r.ts, ver: m[3] || '', body: r.body });
+  }
+  if (n === 1) return JSON.parse(mainBody);
+  if (ver) {
+    let raw = mainBody;
+    for (let k = 2; k <= n; k++) { const c = (cand[k] || []).filter(x => x.ver === ver).pop(); if (!c) throw new Error('sync_part_missing'); raw += c.body; }
+    return JSON.parse(raw);
+  }
+  // 예전 형식: 같은 번호 조각이 여러 개면 맞는 조합을 찾음 (최신 조각 우선)
+  const lists = [];
+  for (let k = 2; k <= n; k++) {
+    const seen = new Set(), l = [];
+    for (const c of (cand[k] || []).slice().reverse()) if (!seen.has(c.body)) { seen.add(c.body); l.push(c); }
+    if (!l.length) throw new Error('sync_part_missing');
+    lists.push(l);
+  }
+  let total = 1; for (const l of lists) total *= l.length;
+  if (total <= 5000) {
+    const idx = lists.map(() => 0);
+    for (let t = 0; t < total; t++) {
+      try { return JSON.parse(mainBody + lists.map((l, i) => l[idx[i]].body).join('')); } catch {}
+      for (let i = lists.length - 1; i >= 0; i--) { if (++idx[i] < lists[i].length) break; idx[i] = 0; }
     }
   }
-  return raw;
+  // 그래도 안 되면 읽을 수 있는 항목만 건져냄
+  return salvageSync([mainBody + lists.map(l => l[0].body).join(''), mainBody + lists.map(l => l[l.length - 1].body).join('')]);
+}
+function salvageSync(texts) {
+  const out = { state: {}, proj: {}, projects: {}, keep: {} };
+  const put = (f, k, v) => { if (!out[f][k] || (v.at || 0) > (out[f][k].at || 0)) out[f][k] = v; };
+  for (const t of texts) {
+    const re = /"([^"{}]{1,80})":(\{[^{}]*\})/g; let m;
+    while ((m = re.exec(t))) {
+      let v; try { v = JSON.parse(m[2]); } catch { continue; }
+      if ('s' in v) put('state', m[1], v); else if ('p' in v) put('proj', m[1], v); else if ('name' in v) put('projects', m[1], v); else if ('channel' in v) put('keep', m[1], v);
+    }
+  }
+  out.salvaged = true;
+  return out;
 }
 // ================= AI 현황 보고 (예약 작업이 '나에게 보내기' 대화방에 올린 최신 보고) =================
 const REPORT_HEAD = '📊 프로젝트 현황 보고';
@@ -529,7 +578,8 @@ async function pushSync() {
   const chunks = [];
   for (let i = 0; i < body.length; i += SYNC_PART) chunks.push(body.slice(i, i + SYNC_PART));
   const n = chunks.length;
-  const text = SYNC_HEAD + (n > 1 ? ' [1/' + n + ']' : '') + '\n```' + chunks[0] + '```';
+  const ver = Math.random().toString(36).slice(2, 8); // 이번 저장의 표시: 조각이 섞이지 않게 같은 표시끼리만 이어 붙임
+  const text = SYNC_HEAD + ' [1/' + n + ' v:' + ver + ']' + '\n```' + chunks[0] + '```';
   const channel = await selfChannel();
   let ok = false;
   if (syncMsg && syncMsg.ts) {
@@ -541,16 +591,20 @@ async function pushSync() {
     syncMsg = { channel, ts: j.ts }; LS.set('syncMsg', syncMsg);
   }
   for (let k = 2; k <= n; k++) {
-    const t = PART_HEAD + k + '/' + n + '\n```' + chunks[k - 1] + '```';
-    if (syncParts[k]) {
-      try { await slack('chat.update', { channel, ts: syncParts[k], text: t }); continue; }
-      catch (e) { if (e.message !== 'message_not_found') throw e; }
+    const t = PART_HEAD + k + '/' + n + ' v:' + ver + '\n```' + chunks[k - 1] + '```';
+    const list = syncParts[k] || [];
+    let done = false;
+    while (list.length && !done) {
+      try { await slack('chat.update', { channel, ts: list[0], text: t }); done = true; }
+      catch (e) { if (e.message !== 'message_not_found') throw e; list.shift(); }
     }
-    const j = await slack('chat.postMessage', { channel, thread_ts: syncMsg.ts, text: t, unfurl_links: false });
-    syncParts[k] = j.ts;
+    if (!done) { const j = await slack('chat.postMessage', { channel, thread_ts: syncMsg.ts, text: t, unfurl_links: false }); list.unshift(j.ts); }
+    // 같은 번호의 겹친 조각은 지움
+    for (const ts of list.splice(1)) { try { await slack('chat.delete', { channel, ts }); } catch {} }
+    syncParts[k] = list;
   }
   // 남는 옛 조각은 지움
-  for (const k of Object.keys(syncParts)) if (+k > n) { try { await slack('chat.delete', { channel, ts: syncParts[k] }); } catch {} delete syncParts[k]; }
+  for (const k of Object.keys(syncParts)) if (+k > n) { for (const ts of syncParts[k]) { try { await slack('chat.delete', { channel, ts }); } catch {} } delete syncParts[k]; }
 }
 function schedulePush() {
   saveLocal();

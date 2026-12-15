@@ -39,6 +39,7 @@ const cfg = {
   sendCc: process.env.SEND_CC !== 'false',
   sendGroup: process.env.SEND_GROUP !== 'false',
   dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
+  archiveDir: process.env.ARCHIVE_DIR || '', // 비우면 data/archive (나중에 NAS 폴더로 바꿀 수 있음)
   otpSecret: (process.env.OTP_SECRET || '').trim(),
   webPort: parseInt(process.env.WEB_PORT || '8787', 10) || 0,
   webDir: process.env.WEB_DIR || (fs.existsSync(path.join(__dirname, 'web', 'index.html')) ? path.join(__dirname, 'web') : path.join(__dirname, '..')),
@@ -77,6 +78,37 @@ function saveLocal() {
   for (const [k, v] of Object.entries(local.cards)) if (v.at < cut) delete local.cards[k];
   fs.writeFileSync(STATE_FILE + '.tmp', JSON.stringify(local));
   fs.renameSync(STATE_FILE + '.tmp', STATE_FILE);
+}
+
+// ================= 장기 보관 (처리 기록을 지우지 않고 월별 파일에 한 줄씩 쌓음) =================
+const ARCHIVE_DIR = cfg.archiveDir || path.join(cfg.dataDir, 'archive');
+const ARCHIVE_INDEX = path.join(cfg.dataDir, 'archive-index.json');
+let archived = {}; // key -> 마지막으로 쌓은 상태 표시 (같은 기록을 두 번 쌓지 않게)
+try { archived = JSON.parse(fs.readFileSync(ARCHIVE_INDEX, 'utf8')); } catch {}
+const HOW_NAME = { confirm: '컨펌', read: '읽음', pass: '패스', emoji: '이모지' };
+function archiveSync(sync) {
+  const lines = {}; let n = 0;
+  for (const [key, v] of Object.entries(sync.state)) {
+    const sig = v.s + '|' + (v.how || '') + '|' + (v.at || 0);
+    if (archived[key] === sig || !(v.s === 'done' || v.s === 'todo' || (v.s === 'none' && archived[key]))) continue;
+    const it = items.get(key) || sync.keep[key] || {};
+    const [channel, ts] = key.split(':');
+    const pid = projOf(sync, key), pj = pid && sync.projects[pid];
+    const rec = {
+      처리시각: new Date(v.at || Date.now()).toISOString(), 상태: v.s === 'done' ? (HOW_NAME[v.how] || '처리') : v.s === 'todo' ? '할 일' : '처리 취소',
+      이모지: v.emo || '', 슬랙에서: !!v.auto, 프로젝트: pj ? pj.name : '',
+      메시지시각: new Date(parseFloat(ts) * 1000).toISOString(), 보낸사람: it.who || names[it.user] || it.username || '', 채널: it.channelName || '', DM: !!it.isIm,
+      링크: it.permalink || '', 본문: it.text || '', key,
+    };
+    const month = rec.처리시각.slice(0, 7);
+    (lines[month] = lines[month] || []).push(JSON.stringify(rec));
+    archived[key] = sig; n++;
+  }
+  if (!n) return;
+  fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+  for (const [month, l] of Object.entries(lines)) fs.appendFileSync(path.join(ARCHIVE_DIR, 'slack-tags-' + month + '.jsonl'), l.join('\n') + '\n');
+  fs.writeFileSync(ARCHIVE_INDEX + '.tmp', JSON.stringify(archived)); fs.renameSync(ARCHIVE_INDEX + '.tmp', ARCHIVE_INDEX);
+  log('처리 기록 ' + n + '건을 장기 보관 파일에 쌓았습니다.');
 }
 
 const log = (...a) => console.log(new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' }), ...a);
@@ -128,6 +160,7 @@ function parseReport(msg) {
 const SYNC_PART = 3000;
 const PART_HEAD = '🗂 동기화 데이터 ';
 let syncParts = {};
+let repairPending = false;
 const stripPart = t => decodeEnt(t).replace(/^[^\n]*\n?/, '').replace(/^\s*```/, '').replace(/```\s*$/, '');
 async function pullSync() {
   const { syncMsg, reportMsg } = await readSelfDm();
@@ -137,25 +170,79 @@ async function pullSync() {
   const empty = { state: {}, proj: {}, projects: {}, keep: {} };
   if (!syncMsg) return empty;
   try {
-    const n = parseInt((decodeEnt(syncMsg.text).split('\n')[0].match(/\[1\/(\d+)\]/) || [])[1] || '1', 10);
-    let raw = stripPart(syncMsg.text);
-    if (n > 1 || syncMsg.reply_count) {
-      const parts = {}; let cursor;
+    const head = decodeEnt(syncMsg.text).split('\n')[0];
+    const replies = [];
+    if (/\[1\/\d+/.test(head) || syncMsg.reply_count) {
+      let cursor;
       for (let i = 0; i < 5; i++) {
         const j = await user.conversations.replies({ channel: selfDm, ts: syncMsg.ts, limit: 200, ...(cursor ? { cursor } : {}) });
         for (const r of j.messages || []) {
           if (r.ts === syncMsg.ts || r.user !== me.id) continue;
           r.text = normHead(r.text);
-          const m = decodeEnt(r.text || '').match(/^🗂 동기화 데이터 (\d+)\/(\d+)/);
-          if (m) { syncParts[m[1]] = r.ts; parts[m[1]] = stripPart(r.text); }
+          const h = decodeEnt(r.text || '').split('\n')[0], m = h.match(/^🗂 동기화 데이터 (\d+)\//);
+          if (!m) continue;
+          (syncParts[m[1]] = syncParts[m[1]] || []).push(r.ts);
+          replies.push({ ts: r.ts, head: h, body: stripPart(r.text) });
         }
         cursor = j.response_metadata && j.response_metadata.next_cursor;
         if (!cursor) break;
       }
-      for (let k = 2; k <= n; k++) { if (parts[k] == null) throw new Error('part_missing'); raw += parts[k]; }
     }
-    return Object.assign(empty, JSON.parse(raw));
-  } catch { log('동기화 데이터를 읽지 못했습니다'); return null; }
+    const data = assembleSync(head, stripPart(syncMsg.text), replies);
+    // 겹친 조각이 있거나 예전 형식이면 한 번 다시 저장해 정리
+    if (!repairPending && (Object.values(syncParts).some(l => l.length > 1) || (/\[1\/\d+/.test(head) && !/v:/.test(head)))) { repairPending = true; setTimeout(() => editSync(() => {}).then(() => log('동기화 조각을 정리했습니다.')).catch(e => log('동기화 정리 실패:', e.message)).finally(() => { repairPending = false; }), 2000); }
+    if (data.salvaged) { delete data.salvaged; log('⚠️ 동기화 조각이 겹쳐 있어 읽을 수 있는 항목만 살렸습니다. 다음 저장 때 정리됩니다.'); }
+    return Object.assign(empty, data);
+  } catch (e) { log('동기화 데이터를 읽지 못했습니다:', e.message); return null; }
+}
+// 동기화 조각 조립 (웹 앱·서버 공용 로직)
+// mainBody: 본 메시지 코드블록 내용, head: 본 메시지 첫 줄, replies: [{ts, head, body}] (스레드 순서)
+function assembleSync(head, mainBody, replies) {
+  const n = parseInt((head.match(/\[1\/(\d+)/) || [])[1] || '1', 10);
+  const ver = (head.match(/v:([a-z0-9]+)/) || [])[1] || '';
+  const cand = {};
+  for (const r of replies) {
+    const m = r.head.match(/동기화 데이터 (\d+)\/(\d+)(?:\s+v:([a-z0-9]+))?/);
+    if (!m) continue;
+    (cand[m[1]] = cand[m[1]] || []).push({ ts: r.ts, ver: m[3] || '', body: r.body });
+  }
+  if (n === 1) return JSON.parse(mainBody);
+  if (ver) {
+    let raw = mainBody;
+    for (let k = 2; k <= n; k++) { const c = (cand[k] || []).filter(x => x.ver === ver).pop(); if (!c) throw new Error('sync_part_missing'); raw += c.body; }
+    return JSON.parse(raw);
+  }
+  // 예전 형식: 같은 번호 조각이 여러 개면 맞는 조합을 찾음 (최신 조각 우선)
+  const lists = [];
+  for (let k = 2; k <= n; k++) {
+    const seen = new Set(), l = [];
+    for (const c of (cand[k] || []).slice().reverse()) if (!seen.has(c.body)) { seen.add(c.body); l.push(c); }
+    if (!l.length) throw new Error('sync_part_missing');
+    lists.push(l);
+  }
+  let total = 1; for (const l of lists) total *= l.length;
+  if (total <= 5000) {
+    const idx = lists.map(() => 0);
+    for (let t = 0; t < total; t++) {
+      try { return JSON.parse(mainBody + lists.map((l, i) => l[idx[i]].body).join('')); } catch {}
+      for (let i = lists.length - 1; i >= 0; i--) { if (++idx[i] < lists[i].length) break; idx[i] = 0; }
+    }
+  }
+  // 그래도 안 되면 읽을 수 있는 항목만 건져냄
+  return salvageSync([mainBody + lists.map(l => l[0].body).join(''), mainBody + lists.map(l => l[l.length - 1].body).join('')]);
+}
+function salvageSync(texts) {
+  const out = { state: {}, proj: {}, projects: {}, keep: {} };
+  const put = (f, k, v) => { if (!out[f][k] || (v.at || 0) > (out[f][k].at || 0)) out[f][k] = v; };
+  for (const t of texts) {
+    const re = /"([^"{}]{1,80})":(\{[^{}]*\})/g; let m;
+    while ((m = re.exec(t))) {
+      let v; try { v = JSON.parse(m[2]); } catch { continue; }
+      if ('s' in v) put('state', m[1], v); else if ('p' in v) put('proj', m[1], v); else if ('name' in v) put('projects', m[1], v); else if ('channel' in v) put('keep', m[1], v);
+    }
+  }
+  out.salvaged = true;
+  return out;
 }
 // 처리 기록 정리: 수집 기간 + 3일보다 오래된 메시지의 완료·패스 기록은 지움 (프로젝트·할 일은 유지)
 const SYNC_MAX = 60000; // 조각으로 나눠 저장하지만 너무 커지지 않게 상한을 둠
@@ -184,7 +271,8 @@ async function pushSync(sync) {
   const chunks = [];
   for (let i = 0; i < body.length; i += SYNC_PART) chunks.push(body.slice(i, i + SYNC_PART));
   const n = chunks.length;
-  const text = SYNC_HEAD + (n > 1 ? ' [1/' + n + ']' : '') + '\n```' + chunks[0] + '```';
+  const ver = Math.random().toString(36).slice(2, 8); // 이번 저장의 표시: 조각이 섞이지 않게 같은 표시끼리만 이어 붙임
+  const text = SYNC_HEAD + ' [1/' + n + ' v:' + ver + ']' + '\n```' + chunks[0] + '```';
   let ok = false;
   if (syncMsgTs) {
     try { await user.chat.update({ channel: selfDm, ts: syncMsgTs, text }); ok = true; }
@@ -192,16 +280,20 @@ async function pushSync(sync) {
   }
   if (!ok) { const j = await user.chat.postMessage({ channel: selfDm, text, unfurl_links: false }); syncMsgTs = j.ts; }
   for (let k = 2; k <= n; k++) {
-    const t = PART_HEAD + k + '/' + n + '\n```' + chunks[k - 1] + '```';
-    if (syncParts[k]) {
-      try { await user.chat.update({ channel: selfDm, ts: syncParts[k], text: t }); continue; }
-      catch (e) { if (slackErr(e) !== 'message_not_found') throw e; }
+    const t = PART_HEAD + k + '/' + n + ' v:' + ver + '\n```' + chunks[k - 1] + '```';
+    const list = syncParts[k] || [];
+    let done = false;
+    while (list.length && !done) {
+      try { await user.chat.update({ channel: selfDm, ts: list[0], text: t }); done = true; }
+      catch (e) { if (slackErr(e) !== 'message_not_found') throw e; list.shift(); }
     }
-    const j = await user.chat.postMessage({ channel: selfDm, thread_ts: syncMsgTs, text: t, unfurl_links: false });
-    syncParts[k] = j.ts;
+    if (!done) { const j = await user.chat.postMessage({ channel: selfDm, thread_ts: syncMsgTs, text: t, unfurl_links: false }); list.unshift(j.ts); }
+    // 같은 번호의 겹친 조각은 지움
+    for (const ts of list.splice(1)) await user.chat.delete({ channel: selfDm, ts }).catch(() => {});
+    syncParts[k] = list;
   }
   // 남는 옛 조각은 지움
-  for (const k of Object.keys(syncParts)) if (+k > n) { await user.chat.delete({ channel: selfDm, ts: syncParts[k] }).catch(() => {}); delete syncParts[k]; }
+  for (const k of Object.keys(syncParts)) if (+k > n) { for (const ts of syncParts[k]) await user.chat.delete({ channel: selfDm, ts }).catch(() => {}); delete syncParts[k]; }
 }
 // 동기화 데이터를 읽고 → 고치고 → 저장 (읽기 실패 시 덮어쓰지 않음)
 let syncLock = Promise.resolve();
@@ -700,6 +792,8 @@ async function poll() {
       if (v.s !== 'done') continue;
       if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + (v.emo && v.emo !== '?' ? ' (:' + v.emo + ':)' : '') + (v.auto ? ' (슬랙에서)' : ' (웹 앱에서)'));
     }
+    // 정리하기 전에 처리 기록을 장기 보관 파일에 쌓음
+    if (sync) { try { archiveSync(sync); } catch (e) { log('장기 보관 오류:', e.message); } }
     // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
     const cut = now - (Math.max(cfg.days, 14) + 3) * 86400;
     for (const [k, it] of items) if (parseFloat(it.ts) < cut && !(sync && (projOf(sync, k) || (st(sync, k) && st(sync, k).s === 'todo')))) items.delete(k);
@@ -723,4 +817,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
+module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, setSelfDm: d => { selfDm = d; } } };
