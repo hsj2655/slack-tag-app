@@ -167,6 +167,21 @@ async function nameOf(uid) {
 }
 
 // ================= 메시지 수집 =================
+// 내가 리액션을 단 메시지 목록 (최근 것부터) → { 'C…:ts': ['이모지', …] }
+async function myReactions(pages) {
+  const out = {}; let cursor;
+  for (let p = 0; p < pages; p++) {
+    const j = await user.reactions.list({ limit: 100, ...(cursor ? { cursor } : {}) });
+    for (const r of j.items || []) {
+      if (r.type !== 'message' || !r.message || !r.channel) continue;
+      const names = (r.message.reactions || []).filter(x => (x.users || []).includes(me.id)).map(x => x.name);
+      out[r.channel + ':' + r.message.ts] = names.length ? names : ['?'];
+    }
+    cursor = j.response_metadata && j.response_metadata.next_cursor;
+    if (!cursor) break;
+  }
+  return out;
+}
 async function search(sinceTs) {
   const d = new Date((sinceTs - 86400) * 1000);
   const after = d.toISOString().slice(0, 10);
@@ -338,7 +353,7 @@ function publishHome(delay = 500) {
 app.event('app_home_opened', async ({ event }) => { if (event.tab === 'home' && event.user === me.id) publishHome(0); });
 
 // ================= 처리 =================
-const HOW_LABEL = { confirm: '✅ 컨펌 완료', read: '👀 읽음 표시 완료', pass: '패스' };
+const HOW_LABEL = { confirm: '✅ 컨펌 완료', read: '👀 읽음 표시 완료', pass: '패스', emoji: '✅ 처리 완료' };
 async function doAction(how, key, notifyCh, notifyTs) {
   const it = items.get(key);
   const [channel, ts] = key.split(':');
@@ -494,13 +509,16 @@ app.view('stm_ask_v', async ({ ack, view }) => {
 });
 
 // ================= 주기 확인 =================
-let polling = false, firstPoll = true;
+let polling = false, firstPoll = true, firstReact = true;
 async function poll() {
   if (polling) return; polling = true;
   try {
     await loadGroups();
     const sync = await pullSync().catch(() => null);
     const now = Date.now() / 1000;
+    let mine = {};
+    try { mine = await myReactions(firstReact ? 10 : 2); firstReact = false; }
+    catch (e) { if (firstReact) log('리액션 목록 확인 오류 (reactions:read 권한 필요):', slackErr(e)); firstReact = false; }
     if (firstPoll || !local.lastTs) {
       // 시작할 때: 최근 N일 목록을 메모리에 채움 (카드는 보내지 않음)
       const { found } = await search(now - cfg.days * 86400);
@@ -514,6 +532,7 @@ async function poll() {
       for (const it of found) items.set(it.key, it);
       for (const it of fresh) {
         if (sync && st(sync, it.key) && st(sync, it.key).s === 'done') continue;
+        if (mine[it.key]) continue; // 이미 슬랙에서 이모지를 단 메시지는 카드를 보내지 않음
         if ((it.kind === 'cc' && !cfg.sendCc) || (it.kind === 'group' && !cfg.sendGroup)) continue;
         if (parseFloat(it.ts) <= local.lastTs - 300) continue;
         await sendCard(it);
@@ -521,10 +540,27 @@ async function poll() {
       }
       local.lastTs = Math.max(local.lastTs, maxTs); saveLocal();
     }
-    // 웹 앱에서 처리한 건 카드에 표시, 패스한 건 메모리에서 지움
+    // 내가 이모지를 단 메시지(슬랙에서 직접 단 것 포함)는 자동으로 처리 완료
+    if (sync) {
+      try {
+        const auto = [];
+        for (const [k, names] of Object.entries(mine)) {
+          const v = sync.state[k];
+          if (!items.has(k) || (v && (v.s === 'done' || v.undo))) continue;
+          const how = names.includes(cfg.emoji) ? 'confirm' : names.includes('eyes') ? 'read' : 'emoji';
+          auto.push([k, { s: 'done', how, emo: how === 'confirm' ? cfg.emoji : how === 'read' ? 'eyes' : names[0], auto: true }]);
+        }
+        if (auto.length) {
+          const fresh = await editSync((s, t) => { for (const [k, v] of auto) { const c = s.state[k]; if (!(c && (c.s === 'done' || c.undo))) s.state[k] = { ...v, at: t }; } });
+          Object.assign(sync.state, fresh.state);
+          log('슬랙에서 이모지 단 메시지 ' + auto.length + '건을 처리 완료로 옮겼습니다.');
+        }
+      } catch (e) { log('자동 처리 기록 오류:', slackErr(e)); }
+    }
+    // 웹 앱·슬랙에서 처리한 건 카드에 표시, 패스한 건 메모리에서 지움
     if (sync) for (const [key, v] of Object.entries(sync.state)) {
       if (v.s !== 'done') continue;
-      if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + ' (웹 앱에서)');
+      if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + (v.emo && v.emo !== '?' ? ' (:' + v.emo + ':)' : '') + (v.auto ? ' (슬랙에서)' : ' (웹 앱에서)'));
       if (v.how === 'pass') items.delete(key);
     }
     // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
@@ -548,4 +584,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
+module.exports = { _test: { poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };

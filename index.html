@@ -488,6 +488,21 @@ function isCC(text) {
 }
 
 // ================= 불러오기 =================
+// 내가 리액션을 단 메시지 목록 (최근 것부터) → { 'C…:ts': ['이모지', …] }
+async function myReactions(pages) {
+  const out = {}; let cursor = '';
+  for (let p = 0; p < pages; p++) {
+    const j = await slack('reactions.list', cursor ? { limit: 100, cursor } : { limit: 100 });
+    for (const r of j.items || []) {
+      if (r.type !== 'message' || !r.message || !r.channel) continue;
+      const names = (r.message.reactions || []).filter(x => (x.users || []).includes(me.id)).map(x => x.name);
+      out[r.channel + ':' + r.message.ts] = names.length ? names : ['?'];
+    }
+    cursor = j.response_metadata && j.response_metadata.next_cursor;
+    if (!cursor) break;
+  }
+  return out;
+}
 async function refresh(full = false) {
   if (!cfg.token) { openSettings(); return; }
   if (loading) return;
@@ -545,16 +560,19 @@ async function refresh(full = false) {
     }
     for (const k of Object.keys(items)) { items[k].cc = isCC(items[k].text); items[k].grp = !mentionsMe(items[k].text) && mentionsGroup(items[k].text); }
 
-    // 슬랙에서 이미 리액션 단 건은 자동 처리완료
-    for (const k of fresh.filter(k => !sync.state[k]).slice(0, 40)) {
-      const it = items[k];
-      try {
-        const j = await slack('reactions.get', { channel: it.channel, timestamp: it.ts });
-        const mine = ((j.message && j.message.reactions) || []).filter(r => (r.users || []).includes(me.id)).map(r => r.name);
-        if (mine.includes(cfg.emoji)) sync.state[k] = { s: 'done', how: 'confirm', at: Date.now(), auto: true };
-        else if (mine.includes('eyes')) sync.state[k] = { s: 'done', how: 'read', at: Date.now(), auto: true };
-      } catch {}
-    }
+    // 내가 이모지를 단 메시지(슬랙에서 직접 단 것 포함)는 자동으로 처리 완료
+    try {
+      const mine = await myReactions(full || !lastTs ? 5 : 2);
+      let changed = false;
+      for (const [k, names] of Object.entries(mine)) {
+        const v = sync.state[k];
+        if (!items[k] || (v && (v.s === 'done' || v.undo))) continue;
+        const how = names.includes(cfg.emoji) ? 'confirm' : names.includes('eyes') ? 'read' : 'emoji';
+        sync.state[k] = { s: 'done', how, emo: how === 'confirm' ? cfg.emoji : how === 'read' ? 'eyes' : names[0], at: Date.now(), auto: true };
+        changed = true;
+      }
+      if (changed) schedulePush();
+    } catch (e) { console.warn('리액션 목록 확인 실패', e); }
 
     const uids = new Set();
     Object.values(items).forEach(it => { if (it.user) uids.add(it.user); (it.text.match(/<@([UW][A-Z0-9]+)/g) || []).forEach(s => uids.add(s.slice(2))); });
@@ -617,7 +635,7 @@ async function act(key, how, card) {
       const prev = st(key) && st(key).how;
       const name = prev === 'confirm' ? cfg.emoji : prev === 'read' ? 'eyes' : null;
       if (name) { try { await slack('reactions.remove', { channel: it.channel, timestamp: it.ts, name }); } catch (e) { if (e.message !== 'no_reaction') throw e; } }
-      sync.state[key] = { s: 'none', at: now };
+      sync.state[key] = { s: 'none', undo: true, at: now };
       toast('처리를 취소했습니다' + (name ? ' (리액션도 제거)' : ''));
     }
     schedulePush(); render();
@@ -657,7 +675,7 @@ function fmtTime(ts) {
     : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return it.grp ? 'group' : it.cc ? 'cc' : 'direct'; }
-const HOW = { confirm: '컨펌', read: '읽음', pass: '패스' };
+const HOW = { confirm: '컨펌', read: '읽음', pass: '패스', emoji: '이모지' };
 
 function render() {
   const projects = projList();
@@ -696,7 +714,7 @@ function render() {
     let tags = it.grp ? '<span class="tag proj">그룹</span>' + (it.cc ? ' <span class="tag cc">cc</span>' : '') : it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
     if (b === 'todo') tags += ' <span class="tag todo">할 일</span>';
     if (pj && tab !== 'proj') tags += ' <span class="tag proj">' + esc(pj.name) + '</span>';
-    if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
+    if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.emo ? ' :' + esc(s.emo) + ':' : '') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
     const btns = b === 'done' ? '<button data-a="undo">처리 취소</button>'
       : '<button class="confirm" data-a="confirm">✅ 컨펌</button><button data-a="read">👀 읽음</button><button data-a="pass">패스</button>' +
         (b === 'todo' ? '<button data-a="restore">할 일 해제</button>' : '<button data-a="todo">📌 할 일</button>');
