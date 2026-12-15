@@ -25,7 +25,19 @@
 6. 위쪽 노란 띠의 **reinstall your app** → 허용
 7. 같은 화면에서 **Bot User OAuth Token**(`xoxb-…`)과 **User OAuth Token**(`xoxp-…`) 복사
 
-## 2. Windows 데스크탑에서 실행 (테스트용)
+## 2. 맥미니에서 운영 (추천: 메인 서버)
+
+1. https://nodejs.org 에서 **LTS** 버전 설치
+2. 이 `server` 폴더를 맥미니의 원하는 곳(예: `~/slack-tag-server`)에 복사
+3. `start-mac.command` 더블클릭 → 처음에는 `.env`가 텍스트 편집기로 열립니다. 토큰 3개와 `CONFIRM_EMOJI`를 넣고 저장
+   (막히면: 파일 우클릭 → 열기. 또는 터미널에서 `bash start-mac.command`)
+4. 다시 `start-mac.command` 실행 → "슬랙에 연결했습니다"가 나오면 성공 → 창을 닫아 끄기
+5. `install-mac-autostart.command` 실행 → 맥을 재부팅해도 자동으로 켜지고, 꺼지면 다시 켜집니다. 로그는 `data/server.log`
+6. 시스템 설정 → **에너지**: "디스플레이가 꺼져 있을 때 자동으로 잠자기 방지", "정전 후 자동으로 시동" 켜기
+7. 시스템 설정 → 사용자 및 그룹 → **자동 로그인** 켜기 (재부팅 후 로그인해야 서버가 켜짐. 파일 볼트를 쓰면 자동 로그인이 안 되니 그때는 재부팅 후 한 번 로그인)
+8. 자동 실행 끄기: 터미널에서 `launchctl bootout gui/$(id -u)/com.slacktag.server`
+
+## 3. Windows 데스크탑에서 실행 (테스트용)
 
 1. https://nodejs.org 에서 **LTS** 버전 설치
 2. 이 `server` 폴더를 원하는 곳에 두고 `start-windows.bat` 더블클릭
@@ -33,7 +45,7 @@
 4. `start-windows.bat`를 다시 더블클릭 → "슬랙에 연결했습니다"가 나오면 성공
 5. 창을 닫으면 서버가 멈춥니다. 컴퓨터를 끄면 카드도 오지 않습니다.
 
-## 3. UGREEN NAS (DXP4800 Plus)로 옮기기
+## 4. UGREEN NAS (DXP4800 Plus)로 옮기기
 
 1. NAS의 App Center에서 **Docker** 설치
 2. 파일 관리자에서 `docker/slack-tag-bot` 폴더를 만들고, 이 `server` 폴더의 파일을 모두 복사
