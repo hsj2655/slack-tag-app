@@ -94,19 +94,41 @@ function parseReport(msg) {
   for (const k in sections) sections[k] = sections[k].join('\n').trim();
   return { at: parseFloat(msg.ts) * 1000, sections };
 }
+// 슬랙 메시지 한 개에 들어가는 글자 수가 넉넉하지 않아서(약 4천 자), 길면 3천 자 조각으로 나눠 저장합니다.
+// 첫 조각은 본 메시지, 나머지는 그 메시지의 스레드 댓글("🗂 동기화 데이터 2/3" …)에 둡니다. (웹 앱과 같은 방식)
+const SYNC_PART = 3000;
+const PART_HEAD = '🗂 동기화 데이터 ';
+let syncParts = {};
+const stripPart = t => decodeEnt(t).replace(/^[^\n]*\n?/, '').replace(/^\s*```/, '').replace(/```\s*$/, '');
 async function pullSync() {
   const { syncMsg, reportMsg } = await readSelfDm();
   report = parseReport(reportMsg);
   syncMsgTs = syncMsg ? syncMsg.ts : null;
+  syncParts = {};
   const empty = { state: {}, proj: {}, projects: {}, keep: {} };
   if (!syncMsg) return empty;
   try {
-    const raw = decodeEnt(syncMsg.text).slice(SYNC_HEAD.length).replace(/^\s*```/, '').replace(/```\s*$/, '');
+    const n = parseInt((decodeEnt(syncMsg.text).split('\n')[0].match(/\[1\/(\d+)\]/) || [])[1] || '1', 10);
+    let raw = stripPart(syncMsg.text);
+    if (n > 1 || syncMsg.reply_count) {
+      const parts = {}; let cursor;
+      for (let i = 0; i < 5; i++) {
+        const j = await user.conversations.replies({ channel: selfDm, ts: syncMsg.ts, limit: 200, ...(cursor ? { cursor } : {}) });
+        for (const r of j.messages || []) {
+          if (r.ts === syncMsg.ts || r.user !== me.id) continue;
+          const m = decodeEnt(r.text || '').match(/^🗂 동기화 데이터 (\d+)\/(\d+)/);
+          if (m) { syncParts[m[1]] = r.ts; parts[m[1]] = stripPart(r.text); }
+        }
+        cursor = j.response_metadata && j.response_metadata.next_cursor;
+        if (!cursor) break;
+      }
+      for (let k = 2; k <= n; k++) { if (parts[k] == null) throw new Error('part_missing'); raw += parts[k]; }
+    }
     return Object.assign(empty, JSON.parse(raw));
   } catch { log('동기화 데이터를 읽지 못했습니다'); return null; }
 }
 // 처리 기록 정리: 수집 기간 + 3일보다 오래된 메시지의 완료·패스 기록은 지움 (프로젝트·할 일은 유지)
-const SYNC_MAX = 38000; // 슬랙 메시지 한 개 한도(약 4만 자)보다 여유 있게
+const SYNC_MAX = 60000; // 조각으로 나눠 저장하지만 너무 커지지 않게 상한을 둠
 const msgTsOf = k => parseFloat(String(k).split(':')[1]) || 0;
 function compactSync(sync) {
   const cutMsg = Date.now() / 1000 - (Math.max(cfg.days, 14) + 3) * 86400, cut = Date.now() - 30 * 86400000;
@@ -128,13 +150,28 @@ function compactSync(sync) {
   return body;
 }
 async function pushSync(sync) {
-  const text = SYNC_HEAD + '\n```' + compactSync(sync) + '```';
+  const body = compactSync(sync);
+  const chunks = [];
+  for (let i = 0; i < body.length; i += SYNC_PART) chunks.push(body.slice(i, i + SYNC_PART));
+  const n = chunks.length;
+  const text = SYNC_HEAD + (n > 1 ? ' [1/' + n + ']' : '') + '\n```' + chunks[0] + '```';
+  let ok = false;
   if (syncMsgTs) {
-    try { await user.chat.update({ channel: selfDm, ts: syncMsgTs, text }); return; }
-    catch (e) { if (slackErr(e) !== 'message_not_found') throw e; }
+    try { await user.chat.update({ channel: selfDm, ts: syncMsgTs, text }); ok = true; }
+    catch (e) { if (slackErr(e) !== 'message_not_found') throw e; syncParts = {}; }
   }
-  const j = await user.chat.postMessage({ channel: selfDm, text, unfurl_links: false });
-  syncMsgTs = j.ts;
+  if (!ok) { const j = await user.chat.postMessage({ channel: selfDm, text, unfurl_links: false }); syncMsgTs = j.ts; }
+  for (let k = 2; k <= n; k++) {
+    const t = PART_HEAD + k + '/' + n + '\n```' + chunks[k - 1] + '```';
+    if (syncParts[k]) {
+      try { await user.chat.update({ channel: selfDm, ts: syncParts[k], text: t }); continue; }
+      catch (e) { if (slackErr(e) !== 'message_not_found') throw e; }
+    }
+    const j = await user.chat.postMessage({ channel: selfDm, thread_ts: syncMsgTs, text: t, unfurl_links: false });
+    syncParts[k] = j.ts;
+  }
+  // 남는 옛 조각은 지움
+  for (const k of Object.keys(syncParts)) if (+k > n) { await user.chat.delete({ channel: selfDm, ts: syncParts[k] }).catch(() => {}); delete syncParts[k]; }
 }
 // 동기화 데이터를 읽고 → 고치고 → 저장 (읽기 실패 시 덮어쓰지 않음)
 let syncLock = Promise.resolve();
