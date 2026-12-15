@@ -105,8 +105,30 @@ async function pullSync() {
     return Object.assign(empty, JSON.parse(raw));
   } catch { log('동기화 데이터를 읽지 못했습니다'); return null; }
 }
+// 처리 기록 정리: 수집 기간 + 3일보다 오래된 메시지의 완료·패스 기록은 지움 (프로젝트·할 일은 유지)
+const SYNC_MAX = 38000; // 슬랙 메시지 한 개 한도(약 4만 자)보다 여유 있게
+const msgTsOf = k => parseFloat(String(k).split(':')[1]) || 0;
+function compactSync(sync) {
+  const cutMsg = Date.now() / 1000 - (Math.max(cfg.days, 14) + 3) * 86400, cut = Date.now() - 30 * 86400000;
+  const inProj = k => sync.proj[k] && sync.proj[k].p;
+  for (const [k, v] of Object.entries(sync.state)) {
+    if ((v.s === 'done' || v.s === 'none') && (msgTsOf(k) < cutMsg || v.at < cut) && !inProj(k)) { delete sync.state[k]; delete sync.keep[k]; items.delete(k); }
+    else if (v.emo && (v.how === 'confirm' || v.how === 'read')) delete v.emo;
+  }
+  for (const [k, v] of Object.entries(sync.proj)) if (!v.p && v.at < cut) delete sync.proj[k];
+  for (const [id, v] of Object.entries(sync.projects)) if (v.del && v.at < cut) delete sync.projects[id];
+  let body = JSON.stringify(sync);
+  if (body.length > SYNC_MAX) {
+    const old = Object.keys(sync.state).filter(k => (sync.state[k].s === 'done' || sync.state[k].s === 'none') && !inProj(k)).sort((a, b) => msgTsOf(a) - msgTsOf(b));
+    while (body.length > SYNC_MAX && old.length) {
+      for (const k of old.splice(0, 30)) { delete sync.state[k]; delete sync.keep[k]; items.delete(k); }
+      body = JSON.stringify(sync);
+    }
+  }
+  return body;
+}
 async function pushSync(sync) {
-  const text = SYNC_HEAD + '\n```' + JSON.stringify(sync) + '```';
+  const text = SYNC_HEAD + '\n```' + compactSync(sync) + '```';
   if (syncMsgTs) {
     try { await user.chat.update({ channel: selfDm, ts: syncMsgTs, text }); return; }
     catch (e) { if (slackErr(e) !== 'message_not_found') throw e; }
@@ -564,7 +586,7 @@ async function poll() {
       if (v.how === 'pass') items.delete(key);
     }
     // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
-    const cut = now - Math.max(cfg.days, 30) * 86400;
+    const cut = now - (Math.max(cfg.days, 14) + 3) * 86400;
     for (const [k, it] of items) if (parseFloat(it.ts) < cut && !(sync && (projOf(sync, k) || (st(sync, k) && st(sync, k).s === 'todo')))) items.delete(k);
     publishHome(1500);
   } catch (e) { log('확인 중 오류:', slackErr(e)); }
@@ -584,4 +606,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };
+module.exports = { _test: { compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; } } };

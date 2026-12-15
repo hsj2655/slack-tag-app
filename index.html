@@ -262,6 +262,7 @@ function explain(e) {
   if (m === 'missing_scope') return '토큰 권한이 부족합니다. 필요한 권한: ' + ((e.slack && e.slack.needed) || '');
   if (m === 'invalid_name') return '이모지 "' + cfg.emoji + '"을 찾을 수 없습니다. 설정에서 이모지 이름을 확인해주세요.';
   if (m === 'Failed to fetch' || m === 'Load failed') return '슬랙에 연결하지 못했습니다. 인터넷 연결을 확인해주세요.';
+  if (m === 'sync_too_big' || m === 'msg_too_long') return '할 일·프로젝트에 묶인 메시지가 너무 많아 동기화 데이터가 슬랙 메시지 한도를 넘었습니다. 오래된 할 일을 정리해주세요.';
   return '오류: ' + m;
 }
 
@@ -420,10 +421,16 @@ function renderReport(projects) {
   $('#btnProjReq').onclick = () => openAiModal({ projId: curProj });
 }
 
+// 처리 기록을 남겨 둘 기간: 수집 기간 + 3일 (그보다 오래된 메시지는 다시 수집되지 않음)
+const keepDays = () => Math.max(cfg.days || 14, 14) + 3;
+const SYNC_MAX = 38000; // 슬랙 메시지 한 개 한도(약 4만 자)보다 여유 있게
+const msgTsOf = k => parseFloat(String(k).split(':')[1]) || 0;
 function compactSync() {
-  // 30일 지난 처리완료·삭제 기록은 정리 (프로젝트·할 일은 유지)
-  const cut = Date.now() - 30 * 86400000;
-  for (const [k, v] of Object.entries(sync.state)) if ((v.s === 'done' || v.s === 'none') && v.at < cut && !projOf(k)) { delete sync.state[k]; delete sync.keep[k]; }
+  // 수집 기간이 지난 메시지의 처리완료·패스·취소 기록은 정리 (프로젝트·할 일은 유지)
+  const cutMsg = Date.now() / 1000 - keepDays() * 86400, cut = Date.now() - 30 * 86400000;
+  for (const [k, v] of Object.entries(sync.state)) if ((v.s === 'done' || v.s === 'none') && (msgTsOf(k) < cutMsg || v.at < cut) && !projOf(k)) { delete sync.state[k]; delete sync.keep[k]; if (items[k] && !items[k].manual) delete items[k]; }
+  // 짧게 저장: 컨펌·읽음은 이모지 이름을 따로 적지 않음
+  for (const v of Object.values(sync.state)) if (v.emo && (v.how === 'confirm' || v.how === 'read')) delete v.emo;
   for (const [k, v] of Object.entries(sync.proj)) if (!v.p && v.at < cut) delete sync.proj[k];
   for (const [id, v] of Object.entries(sync.projects)) if (v.del && v.at < cut) delete sync.projects[id];
   // 할 일·프로젝트 항목은 다른 기기에서도 보이도록 요약을 같이 보관
@@ -439,6 +446,15 @@ function compactSync() {
 async function pushSync() {
   compactSync();
   let body = JSON.stringify(sync);
+  if (body.length > SYNC_MAX) {
+    // 그래도 길면 가장 오래된 메시지의 처리 기록부터 정리 (이 기기 목록에서도 함께 지움)
+    const old = Object.keys(sync.state).filter(k => (sync.state[k].s === 'done' || sync.state[k].s === 'none') && !projOf(k)).sort((a, b) => msgTsOf(a) - msgTsOf(b));
+    while (body.length > SYNC_MAX && old.length) {
+      for (const k of old.splice(0, 30)) { delete sync.state[k]; delete sync.keep[k]; delete items[k]; }
+      body = JSON.stringify(sync);
+    }
+    if (body.length > SYNC_MAX) throw new Error('sync_too_big');
+  }
   const text = SYNC_HEAD + '\n```' + body + '```';
   const channel = await selfChannel();
   if (syncMsg && syncMsg.ts) {
@@ -578,7 +594,7 @@ async function refresh(full = false) {
     Object.values(items).forEach(it => { if (it.user) uids.add(it.user); (it.text.match(/<@([UW][A-Z0-9]+)/g) || []).forEach(s => uids.add(s.slice(2))); });
     for (const u of uids) if (!userCache[u]) await userName(u);
 
-    const cutoff = Date.now() / 1000 - Math.max(cfg.days, 30) * 86400;
+    const cutoff = Date.now() / 1000 - keepDays() * 86400;
     for (const k of Object.keys(items)) if (parseFloat(items[k].ts) < cutoff && (!st(k) || st(k).s === 'done') && !projOf(k) && !(items[k].manual && !st(k))) delete items[k];
 
     saveLocal();
@@ -718,7 +734,7 @@ function render() {
     const btns = b === 'done' ? '<button data-a="undo">처리 취소</button>'
       : '<button class="confirm" data-a="confirm">✅ 컨펌</button><button data-a="read">👀 읽음</button><button data-a="pass">패스</button>' +
         (b === 'todo' ? '<button data-a="restore">할 일 해제</button>' : '<button data-a="todo">📌 할 일</button>');
-    const sel = opts.length ? '<select data-proj aria-label="프로젝트"><option value="">프로젝트 없음</option>' + opts.map(([id, n]) => '<option value="' + esc(id) + '"' + (pid === id ? ' selected' : '') + '>📁 ' + esc(n) + '</option>').join('') + '</select>' : '';
+    const sel = '<select data-proj aria-label="프로젝트"><option value="">프로젝트 없음</option>' + opts.map(([id, n]) => '<option value="' + esc(id) + '"' + (pid === id ? ' selected' : '') + '>📁 ' + esc(n) + '</option>').join('') + '<option value="__new">+ 새 프로젝트 만들기…</option></select>';
     const link = /^https:/.test(it.permalink) ? '<a href="' + esc(it.permalink) + '" target="_blank" rel="noopener">슬랙에서 열기 ↗</a>' : '';
     return '<div class="item" data-k="' + esc(it.key) + '"><div class="meta"><b>' + esc(userCache[it.user] || it.username || '알 수 없음') + '</b><span>' + esc(it.isIm ? 'DM' : '#' + (it.channelName || it.channel)) + '</span><span>' + fmtTime(it.ts) + '</span>' + tags + link + '</div>' +
       '<div class="text">' + (it.text ? fmtText(it.text) : '<span style="color:var(--sub)">(내용은 슬랙에서 확인하세요)</span>') + '</div><button class="more" style="display:none">더 보기</button>' +
@@ -758,11 +774,19 @@ $('#projbar').addEventListener('click', async e => {
     curProj = null; schedulePush(); render();
   }
 });
-$('#list').addEventListener('change', e => {
+$('#list').addEventListener('change', async e => {
   const sel = e.target.closest('select[data-proj]'); if (!sel) return;
   const key = sel.closest('.item').dataset.k;
-  sync.proj[key] = { p: sel.value, at: Date.now() };
-  const p = sync.projects[sel.value];
+  let pid = sel.value;
+  if (pid === '__new') {
+    const name = (await ask('새 프로젝트 이름', '', '만들고 이 메시지를 바로 묶습니다.') || '').trim();
+    if (!name) { render(); return; }
+    pid = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    sync.projects[pid] = { name, at: Date.now() };
+  }
+  sync.proj[key] = { p: pid, at: Date.now() };
+  sel.value = pid;
+  const p = sync.projects[pid];
   toast(p ? '"' + p.name + '" 프로젝트에 묶었습니다' : '프로젝트에서 뺐습니다');
   schedulePush(); render();
 });
