@@ -1,0 +1,10 @@
+{
+  "name": "slack-tag-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "슬랙 태그 관리 버튼 서버 (소켓 모드)",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "@slack/bolt": "5.1.0" }
+}

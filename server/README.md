@@ -1,0 +1,44 @@
+# 슬랙 태그 관리 버튼 서버
+
+나를 태그한 새 메시지를 1분 안에 슬랙 **태그 관리** 앱 대화창으로 보내고,
+카드의 버튼(✅ 컨펌 · 👀 읽음 · 패스 · 📌 할 일)을 누르면 내 계정으로 처리합니다.
+처리 상태는 웹 앱과 자동으로 맞춰집니다.
+
+- 소켓 모드: 서버가 슬랙으로 먼저 연결하므로 공유기 포트 열기·도메인이 필요 없습니다.
+- 외부로 나가는 연결은 slack.com 뿐입니다. 토큰은 이 컴퓨터(또는 NAS)의 `.env` 파일에만 저장됩니다.
+- 메시지 내용은 저장하지 않습니다. `data/state.json`에는 메시지 번호와 카드 위치만 남습니다.
+- 처음 실행한 시점 이후에 온 태그부터 카드로 보냅니다.
+
+## 1. 슬랙 앱 준비 (한 번)
+
+1. [앱 설정](https://api.slack.com/apps) → 이 앱 → **Socket Mode** → Enable Socket Mode 켜기
+   → 토큰 이름에 `socket` 입력 → Generate → 나온 `xapp-…` 값을 복사 (`SLACK_APP_TOKEN`)
+2. **OAuth & Permissions** → Bot Token Scopes에 `chat:write`, `im:write`, `im:history` 가 있는지 확인
+3. 위쪽 노란 띠의 **reinstall your app** → 허용
+4. 같은 화면에서 **Bot User OAuth Token**(`xoxb-…`)과 **User OAuth Token**(`xoxp-…`) 복사
+
+## 2. Windows 데스크탑에서 실행 (테스트용)
+
+1. https://nodejs.org 에서 **LTS** 버전 설치
+2. 이 `server` 폴더를 원하는 곳에 두고 `start-windows.bat` 더블클릭
+3. 처음에는 메모장으로 `.env`가 열립니다. 토큰 3개와 `CONFIRM_EMOJI`(예: 성진확인)를 넣고 저장
+4. `start-windows.bat`를 다시 더블클릭 → "슬랙에 연결했습니다"가 나오면 성공
+5. 창을 닫으면 서버가 멈춥니다. 컴퓨터를 끄면 카드도 오지 않습니다.
+
+## 3. UGREEN NAS (DXP4800 Plus)로 옮기기
+
+1. NAS의 App Center에서 **Docker** 설치
+2. 파일 관리자에서 `docker/slack-tag-bot` 폴더를 만들고, 이 `server` 폴더의 파일을 모두 복사
+   (데스크탑에서 쓰던 `.env`도 함께 복사. `node_modules`, `data`는 빼도 됩니다)
+3. Docker 앱 → **프로젝트(Project)** → 만들기 → 경로로 위 폴더 선택 → `docker-compose.yml`이 자동으로 잡히면 **배포**
+4. 컨테이너 로그에 "슬랙에 연결했습니다"가 보이면 완료. NAS가 켜져 있는 동안 계속 동작하고, 재부팅해도 자동으로 다시 켜집니다.
+5. **데스크탑 서버는 꼭 끄세요.** 두 곳에서 동시에 돌리면 카드가 두 번 옵니다.
+
+## 문제 해결
+
+| 증상 | 확인할 것 |
+|---|---|
+| `[설정 오류]` | `.env`에 토큰 3개와 이모지 이름이 모두 들어갔는지 |
+| `invalid_auth` | 토큰을 잘못 복사했거나 앱을 다시 설치한 뒤 바뀐 토큰인지 |
+| `missing_scope` | 슬랙 앱 권한 추가 후 재설치를 했는지 |
+| 카드가 안 옴 | 처음 실행 이후에 온 태그만 보냅니다. 다른 사람에게 나를 태그해 달라고 해서 확인 |

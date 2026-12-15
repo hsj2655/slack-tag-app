@@ -1,0 +1,11 @@
+services:
+  slack-tag-bot:
+    build: .
+    container_name: slack-tag-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - DATA_DIR=/data
+      - TZ=Asia/Seoul
+    volumes:
+      - ./data:/data
