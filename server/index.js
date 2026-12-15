@@ -190,8 +190,9 @@ async function pullSync() {
       }
     }
     const data = assembleSync(head, stripPart(syncMsg.text), replies);
+    const salvaged = !!data.salvaged;
     // 겹친 조각이 있거나 예전 형식이면 한 번 다시 저장해 정리
-    if (!repairPending && (Object.values(syncParts).some(l => l.length > 1) || (/\[1\/\d+/.test(head) && !/v:/.test(head)))) { repairPending = true; setTimeout(() => editSync(() => {}).then(() => log('동기화 조각을 정리했습니다.')).catch(e => log('동기화 정리 실패:', e.message)).finally(() => { repairPending = false; }), 2000); }
+    if (!repairPending && (salvaged || Object.values(syncParts).some(l => l.length > 1) || (/\[1\/\d+/.test(head) && !/v:/.test(head)))) { repairPending = true; setTimeout(() => editSync(() => {}).then(() => log('동기화 조각을 정리했습니다.')).catch(e => log('동기화 정리 실패:', e.message)).finally(() => { repairPending = false; }), 2000); }
     if (data.salvaged) { delete data.salvaged; log('⚠️ 동기화 조각이 겹쳐 있어 읽을 수 있는 항목만 살렸습니다. 다음 저장 때 정리됩니다.'); }
     return Object.assign(empty, data);
   } catch (e) { log('동기화 데이터를 읽지 못했습니다:', e.message); return null; }
