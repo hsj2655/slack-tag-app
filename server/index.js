@@ -50,6 +50,7 @@ const cfg = {
   },
   separateBots: process.env.SEPARATE_BOTS || '',
   hideBots: process.env.HIDE_BOTS || '',
+  autoPassAnswered: process.env.AUTO_PASS_ANSWERED !== 'false', // 그룹 태그에 다른 사람이 답하면 자동 패스
   tailscaleUsers: (process.env.TAILSCALE_USERS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
 };
 const missing = [];
@@ -95,7 +96,7 @@ function archiveSync(sync) {
     const [channel, ts] = key.split(':');
     const pid = projOf(sync, key), pj = pid && sync.projects[pid];
     const rec = {
-      처리시각: new Date(v.at || Date.now()).toISOString(), 상태: v.s === 'done' ? (HOW_NAME[v.how] || '처리') : v.s === 'todo' ? '할 일' : '처리 취소',
+      처리시각: new Date(v.at || Date.now()).toISOString(), 상태: v.s === 'done' ? (HOW_NAME[v.how] || '처리') + (v.why === 'answered' ? ' (다른 사람 답변)' : '') : v.s === 'todo' ? '할 일' : '처리 취소',
       이모지: v.emo || '', 슬랙에서: !!v.auto, 프로젝트: pj ? pj.name : '',
       메시지시각: new Date(parseFloat(ts) * 1000).toISOString(), 보낸사람: it.who || names[it.user] || it.username || '', 채널: it.channelName || '', DM: !!it.isIm,
       링크: it.permalink || '', 본문: it.text || '', key,
@@ -392,6 +393,39 @@ async function search(sinceTs) {
   }
   for (const it of found) { it.who = (await nameOf(it.user)) || it.username || '알 수 없음'; it.where = it.isIm ? 'DM' : '#' + it.channelName; }
   return { found: found.filter(it => !isHiddenBot(it)), maxTs };
+}
+// 그룹 태그 뒤에 같은 스레드에서 다른 사람이 답했으면 업무가 끝난 것으로 보고 자동 패스
+const answerChecked = {}; // key -> 마지막 확인 시각 (메모리)
+const threadRootOf = it => (String(it.permalink || '').match(/thread_ts=([\d.]+)/) || [])[1] || it.ts;
+async function threadAnswered(it) {
+  const root = threadRootOf(it);
+  const after = new Date((parseFloat(it.ts) - 86400) * 1000).toISOString().slice(0, 10);
+  const where = it.channelName ? 'in:#' + it.channelName : 'in:<#' + it.channel + '>';
+  for (let page = 1; page <= 3; page++) {
+    const j = await user.search.messages({ query: where + ' after:' + after, count: 100, page, sort: 'timestamp', sort_dir: 'asc' });
+    const m = j.messages || {};
+    for (const x of m.matches || []) {
+      if (!x.channel || x.channel.id !== it.channel || parseFloat(x.ts) <= parseFloat(it.ts)) continue;
+      if (!x.user || x.user === it.user || x.user === me.id) continue;
+      const r = (String(x.permalink || '').match(/thread_ts=([\d.]+)/) || [])[1] || x.ts;
+      if (r === root) return true;
+    }
+    if (!m.paging || page >= m.paging.pages) break;
+  }
+  return false;
+}
+async function autoPassAnswered(sync) {
+  const now = Date.now(), done = [];
+  const open = [...items.values()].filter(it => it.kind === 'group' && !sync.state[it.key] && !projOf(sync, it.key) && !it.isIm && now - (answerChecked[it.key] || 0) > 10 * 60000)
+    .sort((a, b) => (answerChecked[a.key] || 0) - (answerChecked[b.key] || 0)).slice(0, 8);
+  for (const it of open) {
+    answerChecked[it.key] = now;
+    try { if (await threadAnswered(it)) done.push(it.key); } catch (e) { log('답변 확인 오류:', slackErr(e)); break; }
+  }
+  if (!done.length) return;
+  const fresh = await editSync((s, t) => { for (const k of done) if (!s.state[k]) s.state[k] = { s: 'done', how: 'pass', why: 'answered', auto: true, at: t }; });
+  Object.assign(sync.state, fresh.state);
+  log('그룹 태그 중 다른 사람이 답한 ' + done.length + '건을 자동 패스했습니다.');
 }
 // 링크로만 알고 있는 항목(할 일·프로젝트에 묶인 오래된 메시지) 내용 채우기
 async function fillFromKeep(sync) {
@@ -792,6 +826,7 @@ async function poll() {
       if (v.s !== 'done') continue;
       if (local.cards[key] && !local.cards[key].final) await markCard(key, (HOW_LABEL[v.how] || '처리') + (v.emo && v.emo !== '?' ? ' (:' + v.emo + ':)' : '') + (v.auto ? ' (슬랙에서)' : ' (웹 앱에서)'));
     }
+    if (sync && cfg.autoPassAnswered) { try { await autoPassAnswered(sync); } catch (e) { log('자동 패스 오류:', slackErr(e)); } }
     // 정리하기 전에 처리 기록을 장기 보관 파일에 쌓음
     if (sync) { try { archiveSync(sync); } catch (e) { log('장기 보관 오류:', e.message); } }
     // 기간 지난 항목 정리 (할 일·프로젝트는 유지)
@@ -817,4 +852,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, setSelfDm: d => { selfDm = d; } } };
+module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, autoPassAnswered, setSelfDm: d => { selfDm = d; } } };

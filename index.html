@@ -877,7 +877,7 @@ function render() {
     let tags = b === 'bot' || isBot(it) ? '<span class="tag proj">업무봇</span>' : it.grp ? '<span class="tag proj">그룹</span>' + (it.cc ? ' <span class="tag cc">cc</span>' : '') : it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
     if (b === 'todo') tags += ' <span class="tag todo">할 일</span>';
     if (pj && tab !== 'proj') tags += ' <span class="tag proj">' + esc(pj.name) + '</span>';
-    if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.emo ? ' :' + esc(s.emo) + ':' : '') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
+    if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.emo ? ' :' + esc(s.emo) + ':' : '') + (s.why === 'answered' ? ' (다른 사람이 답함)' : s.auto ? ' (슬랙에서)' : '') + '</span>';
     const btns = b === 'done' ? '<button data-a="undo">처리 취소</button>'
       : '<button class="confirm" data-a="confirm">✅ 컨펌</button><button data-a="read">👀 읽음</button><button data-a="pass">패스</button>' +
         (b === 'todo' ? '<button data-a="restore">할 일 해제</button>' : '<button data-a="todo">📌 할 일</button>');
