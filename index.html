@@ -248,12 +248,15 @@ function ask(title, value = '', hint = '', input = true) {
 }
 
 // ================= Slack API =================
+const normHead = t => String(t).replace(/^(\*?):card_index_dividers:/, '$1🗂').replace(/^(\*?):bar_chart:/, '$1📊').replace(/^(\*?):robot_face:/, '$1🤖');
 async function slack(method, params = {}) {
   const r = PROXY
     ? await fetch('api/' + method, { method: 'POST', body: new URLSearchParams(params), credentials: 'same-origin', headers: { 'X-STM': '1' } })
     : await fetch('https://slack.com/api/' + method, { method: 'POST', body: new URLSearchParams({ token: cfg.token, ...params }) });
   if (PROXY && (r.status === 401 || r.status === 403 || r.redirected)) { const e = new Error('access_denied'); throw e; }
   const j = await r.json();
+  // 슬랙은 메시지 앞머리 이모지를 :이름: 으로 돌려줌 → 원래 이모지로 맞춰서 비교
+  if (Array.isArray(j.messages)) for (const m of j.messages) if (m.text) m.text = normHead(m.text);
   if (!j.ok) { const e = new Error(j.error || 'unknown_error'); e.slack = j; throw e; }
   return j;
 }

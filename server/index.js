@@ -89,6 +89,7 @@ const items = new Map(); // key -> 메시지 정보 (메모리에만)
 // ================= 동기화 데이터 ('나에게 보내기' 대화방 메시지 1개, 웹 앱과 공유) =================
 const SYNC_HEAD = '🗂 슬랙 태그 관리 앱 동기화 데이터 (지우지 마세요)';
 const REPORT_HEAD = '📊 프로젝트 현황 보고';
+const normHead = t => String(t || '').replace(/^(\*?):card_index_dividers:/, '$1🗂').replace(/^(\*?):bar_chart:/, '$1📊').replace(/^(\*?):robot_face:/, '$1🤖');
 const decodeEnt = s => String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 let syncMsgTs = null, report = null;
 
@@ -98,6 +99,7 @@ async function readSelfDm() {
   for (let i = 0; i < 5 && !(syncMsg && reportMsg); i++) {
     const j = await user.conversations.history({ channel: selfDm, limit: 200, cursor });
     for (const m of j.messages || []) {
+      if (m.text) m.text = normHead(m.text);
       const t = m.text || '';
       if (!syncMsg && m.user === me.id && t.startsWith(SYNC_HEAD)) syncMsg = m;
       if (!reportMsg && t.replace(/^\*+/, '').startsWith(REPORT_HEAD)) reportMsg = m;
@@ -140,6 +142,7 @@ async function pullSync() {
         const j = await user.conversations.replies({ channel: selfDm, ts: syncMsg.ts, limit: 200, ...(cursor ? { cursor } : {}) });
         for (const r of j.messages || []) {
           if (r.ts === syncMsg.ts || r.user !== me.id) continue;
+          r.text = normHead(r.text);
           const m = decodeEnt(r.text || '').match(/^🗂 동기화 데이터 (\d+)\/(\d+)/);
           if (m) { syncParts[m[1]] = r.ts; parts[m[1]] = stripPart(r.text); }
         }
@@ -362,7 +365,7 @@ function rowBlock(it, sync) {
   return {
     type: 'section', block_id: 'row|' + it.key,
     text: { type: 'mrkdwn', text: clip(head + '\n_' + tags.join(' · ') + '_' + body, 2900) },
-    accessory: { type: 'overflow', action_id: 'stm_row', options: [
+    accessory: { type: 'static_select', placeholder: { type: 'plain_text', text: '처리 ▾' }, action_id: 'stm_row', options: [
       { text: { type: 'plain_text', text: '✅ 컨펌' }, value: 'confirm|' + it.key },
       { text: { type: 'plain_text', text: '👀 읽음' }, value: 'read|' + it.key },
       { text: { type: 'plain_text', text: '패스' }, value: 'pass|' + it.key },
