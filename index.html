@@ -55,6 +55,7 @@
   .actions button { border:1px solid var(--line); background:var(--card); color:var(--text); border-radius:8px; padding:8px 12px; cursor:pointer; font-size:14px; min-height:40px; }
   .actions .confirm { background:var(--ok); color:#fff; border-color:var(--ok); font-weight:600; }
   .actions button:disabled { opacity:.5; }
+  .actions a.btn { display:inline-flex; align-items:center; border-radius:8px; padding:8px 12px; font-size:14px; min-height:40px; text-decoration:none; background:var(--accent, #2563eb); color:#fff; }
   .actions select { border:1px solid var(--line); border-radius:8px; padding:8px; font-size:14px; min-height:40px; margin-left:auto; background:var(--card); color:var(--text); max-width:100%; }
   @media (max-width:520px) { .actions button { flex:1 1 auto; } .actions select { margin-left:0; width:100%; } }
   .empty { text-align:center; color:var(--sub); padding:60px 0; line-height:1.7; }
@@ -99,6 +100,7 @@
     <button data-tab="proj" class="active">프로젝트<span class="badge" id="c-proj">0</span></button>
     <button data-tab="direct">요청<span class="badge" id="c-direct">0</span></button>
     <button data-tab="group">그룹 태그<span class="badge" id="c-group">0</span></button>
+    <button data-tab="bot">업무봇<span class="badge" id="c-bot">0</span></button>
     <button data-tab="cc">참조(cc)<span class="badge" id="c-cc">0</span></button>
     <button data-tab="todo">할 일<span class="badge" id="c-todo">0</span></button>
     <button data-tab="ai">Claude 요청함<span class="badge" id="c-ai">0</span></button>
@@ -126,6 +128,9 @@
     <label for="sGroups">추가로 볼 사용자 그룹 ID (선택)</label>
     <input id="sGroups" placeholder="예: S065L4HTF3L, S09TH0PNC84">
     <div class="hint">내가 속한 @그룹은 자동으로 찾아서 '그룹 태그' 탭에 모읍니다. 속하지 않은 그룹도 보고 싶을 때만 ID를 쉼표로 입력하세요.<br><span id="sGroupList"></span></div>
+    <label for="sBots">따로 모을 봇 이름 (선택)</label>
+    <input id="sBots" placeholder="예: taskbot_sales">
+    <div class="hint">이 봇이 보낸 메시지는 '업무봇' 탭에 따로 모읍니다. 봇 메시지의 버튼은 슬랙에서만 누를 수 있어서 '슬랙에서 열기' 버튼을 같이 보여줍니다. 여러 개면 쉼표로 구분하세요.</div>
     <label for="sAuto">자동 새로고침 (분, 0이면 끔)</label>
     <input id="sAuto" type="number" min="0" max="120" inputmode="numeric">
     <label><input id="sNotify" type="checkbox" style="width:auto"> 새 요청이 오면 알림 띄우기 (앱이 열려 있을 때)</label>
@@ -188,7 +193,9 @@ const LS = {
 };
 // 맥미니 서버가 이 화면을 띄울 때는 true 로 바뀝니다. 그때는 토큰을 브라우저에 두지 않고 서버가 슬랙을 대신 호출합니다.
 const PROXY = false;
+const DEFAULT_BOTS = ''; // 맥미니 서버가 .env 의 SEPARATE_BOTS 값으로 바꿔서 내려줌
 const cfg = Object.assign({ token: '', emoji: '', days: 14, groups: '', auto: 5, notify: false }, LS.get('cfg', {}));
+if (cfg.bots == null) cfg.bots = DEFAULT_BOTS;
 if (PROXY) cfg.token = ''; // 서버 모드: 브라우저에 토큰을 남기지 않음
 const ready = () => PROXY || !!cfg.token;
 // 동기화 대상: state(처리 상태), proj(프로젝트 배정), projects, keep(오래된 항목 보관용 요약)
@@ -196,6 +203,7 @@ const ready = () => PROXY || !!cfg.token;
 let sync = LS.get('sync', { state: {}, proj: {}, projects: {}, keep: {} });
 let items = LS.get('items', {});
 let userCache = LS.get('users', {});
+let userHandle = LS.get('handles', {}); // 사용자 아이디(봇 이름 비교용)
 let me = LS.get('me', null);
 let tab = 'proj', curProj = null, autoTimer = null, loading = false;
 
@@ -220,7 +228,7 @@ const saveLocal = () => {
     if (isPass(k)) continue;
     slim[k] = st(k) && st(k).s === 'done' ? { ...it, text: '' } : it;
   }
-  LS.set('sync', sync); LS.set('items', slim); LS.set('users', userCache);
+  LS.set('sync', sync); LS.set('items', slim); LS.set('users', userCache); LS.set('handles', userHandle);
 };
 const st = k => { const v = sync.state[k]; return v && v.s !== 'none' ? v : null; };
 const projOf = k => { const v = sync.proj[k]; return v && v.p ? v.p : ''; };
@@ -262,8 +270,8 @@ async function slack(method, params = {}) {
 }
 async function userName(uid) {
   if (userCache[uid]) return userCache[uid];
-  try { const j = await slack('users.info', { user: uid }); const p = j.user.profile || {}; userCache[uid] = p.display_name || p.real_name || j.user.name || uid; }
-  catch { userCache[uid] = uid; }
+  try { const j = await slack('users.info', { user: uid }); const p = j.user.profile || {}; userCache[uid] = p.display_name || p.real_name || j.user.name || uid; userHandle[uid] = j.user.name || ''; }
+  catch { userCache[uid] = uid; userHandle[uid] = ''; }
   return userCache[uid];
 }
 function explain(e) {
@@ -668,7 +676,7 @@ async function refresh(full = false) {
 
     const uids = new Set();
     Object.values(items).forEach(it => { if (it.user) uids.add(it.user); (it.text.match(/<@([UW][A-Z0-9]+)/g) || []).forEach(s => uids.add(s.slice(2))); });
-    for (const u of uids) if (!userCache[u]) await userName(u);
+    for (const u of uids) if (!userCache[u] || !(u in userHandle)) { delete userCache[u]; await userName(u); }
 
     const cutoff = Date.now() / 1000 - keepDays() * 86400;
     for (const k of Object.keys(items)) if (parseFloat(items[k].ts) < cutoff && (!st(k) || st(k).s === 'done') && !projOf(k) && !(items[k].manual && !st(k))) delete items[k];
@@ -766,13 +774,16 @@ function fmtTime(ts) {
     ? d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })
     : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
-function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return it.grp ? 'group' : it.cc ? 'cc' : 'direct'; }
+// 설정한 봇(예: 업무봇)이 보낸 메시지인지
+const botList = () => String(cfg.bots || '').split(',').map(x => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
+function isBot(it) { const l = botList(); if (!l.length) return false; return [it.username, userHandle[it.user], userCache[it.user]].some(n => n && l.includes(String(n).toLowerCase())); }
+function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return isBot(it) ? 'bot' : it.grp ? 'group' : it.cc ? 'cc' : 'direct'; }
 const HOW = { confirm: '컨펌', read: '읽음', pass: '패스', emoji: '이모지' };
 
 function render() {
   const projects = projList();
   const all = Object.values(items).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
-  const counts = { direct: 0, group: 0, cc: 0, todo: 0, done: 0 };
+  const counts = { direct: 0, group: 0, bot: 0, cc: 0, todo: 0, done: 0 };
   $('#c-ai').textContent = requests.filter(r => !r.replies.length).length;
   all.forEach(it => counts[bucket(it)]++);
   for (const k in counts) $('#c-' + k).textContent = counts[k];
@@ -794,7 +805,7 @@ function render() {
 
   if (!list.length) {
     $('#list').innerHTML = '<div class="empty">' + ({
-      direct: '처리할 요청이 없습니다 🎉', group: autoGroups.list.length || cfg.groups ? '그룹 태그 알림이 없습니다' : '속한 그룹을 아직 찾지 못했습니다. 슬랙 앱에 usergroups:read 권한을 추가하고 다시 설치해주세요.', cc: '참조 알림이 없습니다', todo: '할 일이 없습니다', done: '처리한 항목이 없습니다',
+      direct: '처리할 요청이 없습니다 🎉', group: autoGroups.list.length || cfg.groups ? '그룹 태그 알림이 없습니다' : '속한 그룹을 아직 찾지 못했습니다. 슬랙 앱에 usergroups:read 권한을 추가하고 다시 설치해주세요.', cc: '참조 알림이 없습니다', bot: botList().length ? '봇 메시지가 없습니다' : '설정에서 따로 모을 봇 이름을 넣어주세요 (예: taskbot_sales)', todo: '할 일이 없습니다', done: '처리한 항목이 없습니다',
       proj: projects.length ? '이 프로젝트에 묶인 메시지가 없습니다.<br>다른 탭의 카드 아래 프로젝트 선택 상자에서 고르면 여기로 모입니다.' : '<b>+ 새 프로젝트</b>로 프로젝트를 먼저 만들어주세요.'
     }[tab]) + '</div>';
     return;
@@ -803,7 +814,7 @@ function render() {
   $('#list').innerHTML = list.map(it => {
     const s = st(it.key), b = bucket(it), pid = projOf(it.key);
     const pj = projects.find(p => p.id === pid);
-    let tags = it.grp ? '<span class="tag proj">그룹</span>' + (it.cc ? ' <span class="tag cc">cc</span>' : '') : it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
+    let tags = b === 'bot' || isBot(it) ? '<span class="tag proj">업무봇</span>' : it.grp ? '<span class="tag proj">그룹</span>' + (it.cc ? ' <span class="tag cc">cc</span>' : '') : it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
     if (b === 'todo') tags += ' <span class="tag todo">할 일</span>';
     if (pj && tab !== 'proj') tags += ' <span class="tag proj">' + esc(pj.name) + '</span>';
     if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.emo ? ' :' + esc(s.emo) + ':' : '') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
@@ -814,7 +825,7 @@ function render() {
     const link = /^https:/.test(it.permalink) ? '<a href="' + esc(it.permalink) + '" target="_blank" rel="noopener">슬랙에서 열기 ↗</a>' : '';
     return '<div class="item" data-k="' + esc(it.key) + '"><div class="meta"><b>' + esc(userCache[it.user] || it.username || '알 수 없음') + '</b><span>' + esc(it.isIm ? 'DM' : '#' + (it.channelName || it.channel)) + '</span><span>' + fmtTime(it.ts) + '</span>' + tags + link + '</div>' +
       '<div class="text">' + (it.text ? fmtText(it.text) : '<span style="color:var(--sub)">(내용은 슬랙에서 확인하세요)</span>') + '</div><button class="more" style="display:none">더 보기</button>' +
-      '<div class="actions">' + btns + '<button data-a="ai">🤖 Claude</button>' + sel + '</div></div>';
+      '<div class="actions">' + (isBot(it) && b !== 'done' && /^https:/.test(it.permalink) ? '<a class="btn primary" href="' + esc(it.permalink) + '" target="_blank" rel="noopener">슬랙에서 버튼 누르기 ↗</a>' : '') + btns + '<button data-a="ai">🤖 Claude</button>' + sel + '</div></div>';
   }).join('');
   document.querySelectorAll('.item .text').forEach(el => {
     if (el.scrollHeight > el.clientHeight + 4) {
@@ -934,7 +945,7 @@ $('#addYes').onclick = async () => {
 // ================= 설정 =================
 function openSettings() {
   $('#sToken').value = cfg.token; $('#sEmoji').value = cfg.emoji; $('#sDays').value = cfg.days;
-  $('#sGroups').value = cfg.groups;
+  $('#sGroups').value = cfg.groups; $('#sBots').value = cfg.bots || '';
   $('#sGroupList').textContent = autoGroups.list.length ? '자동으로 찾은 내 그룹: ' + autoGroups.list.map(g => '@' + (g.handle || g.name)).join(', ') : ''; $('#sAuto').value = cfg.auto; $('#sNotify').checked = !!cfg.notify;
   $('#settings').classList.add('show');
 }
@@ -949,6 +960,7 @@ $('#sSave').onclick = async () => {
   if (!cfg.emoji) { toast('컨펌 이모지 이름을 입력해주세요'); return; }
   cfg.days = Math.min(90, Math.max(1, parseInt($('#sDays').value) || 14));
   cfg.groups = $('#sGroups').value.trim();
+  cfg.bots = $('#sBots').value.trim();
   cfg.auto = Math.max(0, parseInt($('#sAuto').value) || 0);
   cfg.notify = $('#sNotify').checked;
   if (cfg.notify && 'Notification' in window && Notification.permission === 'default') { try { await Notification.requestPermission(); } catch {} }

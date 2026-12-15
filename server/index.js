@@ -47,6 +47,7 @@ const cfg = {
     aud: (process.env.CF_ACCESS_AUD || '').trim(),
     emails: (process.env.ALLOWED_EMAILS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
   },
+  separateBots: process.env.SEPARATE_BOTS || '',
   tailscaleUsers: (process.env.TAILSCALE_USERS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
 };
 const missing = [];
@@ -709,7 +710,7 @@ async function main() {
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
   await app.start();
   if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
-  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers });
+  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots });
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);
