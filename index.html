@@ -69,6 +69,7 @@
   .row { display:flex; gap:8px; justify-content:flex-end; margin-top:18px; flex-wrap:wrap; }
   .row button { padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; font-size:15px; }
   .row .primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .tbtn { margin-left:10px; background:none; border:1px solid #fff8; color:#fff; border-radius:6px; padding:4px 10px; font-size:14px; cursor:pointer; }
   #toast { position:fixed; bottom:calc(20px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); background:#111827; color:#fff; padding:10px 16px; border-radius:10px; font-size:14px; display:none; z-index:20; max-width:90vw; }
   .err { color:#fecaca; }
 </style>
@@ -161,13 +162,27 @@ let tab = 'direct', curProj = null, autoTimer = null, loading = false;
 })();
 
 const $ = s => document.querySelector(s);
-const saveLocal = () => { LS.set('sync', sync); LS.set('items', items); LS.set('users', userCache); };
+const isPass = k => { const v = st(k); return !!(v && v.s === 'done' && v.how === 'pass'); };
+// 기기에 남기는 데이터 최소화: 처리 완료 항목은 메시지 내용을 저장하지 않고, 패스 항목은 아예 남기지 않음
+const saveLocal = () => {
+  const slim = {};
+  for (const [k, it] of Object.entries(items)) {
+    if (isPass(k)) continue;
+    slim[k] = st(k) && st(k).s === 'done' ? { ...it, text: '' } : it;
+  }
+  LS.set('sync', sync); LS.set('items', slim); LS.set('users', userCache);
+};
 const st = k => { const v = sync.state[k]; return v && v.s !== 'none' ? v : null; };
 const projOf = k => { const v = sync.proj[k]; return v && v.p ? v.p : ''; };
 const projList = () => Object.entries(sync.projects).filter(([, v]) => !v.del).map(([id, v]) => ({ id, name: v.name, at: v.at })).sort((a, b) => a.at - b.at);
 
-function toast(msg, ms = 2500) {
+function toast(msg, ms = 2500, actLabel, actFn) {
   const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  if (actLabel) {
+    const b = document.createElement('button'); b.textContent = actLabel; b.className = 'tbtn';
+    b.onclick = () => { t.style.display = 'none'; actFn(); };
+    t.append(' ', b);
+  }
   clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = 'none', ms);
 }
 function ask(title, value = '', hint = '', input = true) {
@@ -254,17 +269,13 @@ function compactSync() {
   for (const k of Object.keys(items)) {
     if (projOf(k) || (st(k) && st(k).s === 'todo')) {
       const it = items[k];
-      sync.keep[k] = { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, text: it.text.slice(0, 500), permalink: it.permalink, cc: it.cc, at: sync.keep[k] ? sync.keep[k].at : Date.now() };
+      sync.keep[k] = { channel: it.channel, channelName: it.channelName, isIm: it.isIm, ts: it.ts, user: it.user, username: it.username, permalink: it.permalink, cc: it.cc, at: sync.keep[k] ? sync.keep[k].at : Date.now() };
     }
   }
 }
 async function pushSync() {
   compactSync();
   let body = JSON.stringify(sync);
-  if (body.length > 38000) { // 슬랙 메시지 길이 제한 대비: 보관 요약 줄이기
-    for (const v of Object.values(sync.keep)) v.text = v.text.slice(0, 120);
-    body = JSON.stringify(sync);
-  }
   const text = SYNC_HEAD + '\n```' + body + '```';
   const channel = await selfChannel();
   if (syncMsg && syncMsg.ts) {
@@ -328,6 +339,7 @@ async function refresh() {
           const key = x.channel.id + ':' + x.ts;
           if (seen.has(key) || x.user === me.id) continue;
           seen.add(key);
+          if (isPass(key)) continue;
           if (!items[key]) fresh.push(key);
           items[key] = { key, channel: x.channel.id, channelName: x.channel.name || '', isIm: !!x.channel.is_im, ts: x.ts, user: x.user || '', username: x.username || '', text: x.text || '', permalink: x.permalink || '' };
         }
@@ -335,7 +347,8 @@ async function refresh() {
       }
     }
     // 다른 기기에서 할 일/프로젝트로 지정한 항목 복원
-    for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, ...v };
+    for (const [k, v] of Object.entries(sync.keep)) if (!items[k]) items[k] = { key: k, text: '', ...v };
+    for (const k of Object.keys(items)) if (isPass(k)) delete items[k];
     for (const k of Object.keys(items)) items[k].cc = isCC(items[k].text);
 
     // 슬랙에서 이미 리액션 단 건은 자동 처리완료
@@ -391,7 +404,19 @@ async function act(key, how, card) {
       try { await slack('reactions.add', { channel: it.channel, timestamp: it.ts, name }); } catch (e) { if (e.message !== 'already_reacted') throw e; }
       sync.state[key] = { s: 'done', how, at: now };
       toast(how === 'confirm' ? ':' + cfg.emoji + ': 컨펌 완료' : '👀 읽음 표시 완료');
-    } else if (how === 'pass') { sync.state[key] = { s: 'done', how: 'pass', at: now }; toast('패스 처리했습니다'); }
+    } else if (how === 'pass') {
+      const backup = { item: items[key], state: sync.state[key], proj: sync.proj[key] };
+      sync.state[key] = { s: 'done', how: 'pass', at: now };
+      if (projOf(key)) sync.proj[key] = { p: '', at: now };
+      delete items[key]; delete sync.keep[key];
+      toast('패스: 앱에서 삭제했습니다', 5000, '되돌리기', () => {
+        const t = Date.now();
+        items[key] = backup.item;
+        sync.state[key] = backup.state ? { ...backup.state, at: t } : { s: 'none', at: t };
+        if (backup.proj) sync.proj[key] = { ...backup.proj, at: t };
+        schedulePush(); render();
+      });
+    }
     else if (how === 'todo') { sync.state[key] = { s: 'todo', at: now }; toast('할 일로 옮겼습니다'); }
     else if (how === 'restore') { sync.state[key] = { s: 'none', at: now }; toast('할 일에서 뺐습니다'); }
     else if (how === 'undo') {
@@ -481,7 +506,7 @@ function render() {
     const sel = opts.length ? '<select data-proj aria-label="프로젝트"><option value="">프로젝트 없음</option>' + opts.map(([id, n]) => '<option value="' + esc(id) + '"' + (pid === id ? ' selected' : '') + '>📁 ' + esc(n) + '</option>').join('') + '</select>' : '';
     const link = /^https:/.test(it.permalink) ? '<a href="' + esc(it.permalink) + '" target="_blank" rel="noopener">슬랙에서 열기 ↗</a>' : '';
     return '<div class="item" data-k="' + esc(it.key) + '"><div class="meta"><b>' + esc(userCache[it.user] || it.username || '알 수 없음') + '</b><span>' + esc(it.isIm ? 'DM' : '#' + (it.channelName || it.channel)) + '</span><span>' + fmtTime(it.ts) + '</span>' + tags + link + '</div>' +
-      '<div class="text">' + fmtText(it.text) + '</div><button class="more" style="display:none">더 보기</button>' +
+      '<div class="text">' + (it.text ? fmtText(it.text) : '<span style="color:var(--sub)">(내용은 슬랙에서 확인하세요)</span>') + '</div><button class="more" style="display:none">더 보기</button>' +
       '<div class="actions">' + btns + sel + '</div></div>';
   }).join('');
   document.querySelectorAll('.item .text').forEach(el => {
