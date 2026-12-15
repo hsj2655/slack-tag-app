@@ -320,6 +320,26 @@ async function pullSync() {
   LS.set('syncMsg', syncMsg);
   syncParts = {};
   if (!msg) return;
+  const data = await readSyncMsg(channel, msg, syncParts);
+  try { mergeSync(JSON.parse(data)); } catch { console.warn('동기화 데이터 해석 실패'); throw new Error('sync_unreadable'); }
+  // 예전에 헤더를 못 찾아 새로 만들어진 동기화 메시지가 여러 개 남아 있으면, 거기 있던 패스·프로젝트 기록도 한 번 합쳐 둠
+  if (!LS.get('legacyMerged', false)) {
+    let merged = 0, cursor = '';
+    for (let i = 0; i < 5; i++) {
+      const j = await slack('conversations.history', { channel, limit: 200, ...(cursor ? { cursor } : {}) });
+      for (const m of j.messages || []) {
+        if (m.ts === msg.ts || m.user !== me.id || !(m.text || '').startsWith(SYNC_HEAD)) continue;
+        try { mergeSync(JSON.parse(await readSyncMsg(channel, m, {}))); merged++; } catch (e) { console.warn('예전 동기화 메시지 해석 실패', m.ts, e); }
+      }
+      cursor = j.response_metadata && j.response_metadata.next_cursor;
+      if (!cursor) break;
+    }
+    LS.set('legacyMerged', true);
+    if (merged) { for (const k of Object.keys(items)) if (isPass(k)) delete items[k]; schedulePush(); }
+  }
+}
+// 동기화 메시지 하나(본 메시지 + 스레드 조각)를 읽어 JSON 문자열로 돌려줌
+async function readSyncMsg(channel, msg, partTs) {
   const strip = t => decodeEnt(t).replace(/^[^\n]*\n?/, '').replace(/^\s*```/, '').replace(/```\s*$/, '');
   const head = decodeEnt(msg.text).split('\n')[0];
   const n = parseInt((head.match(/\[1\/(\d+)\]/) || [])[1] || '1', 10);
@@ -332,7 +352,7 @@ async function pullSync() {
       for (const r of j.messages || []) {
         if (r.ts === msg.ts || r.user !== me.id) continue;
         const m = decodeEnt(r.text || '').match(/^🗂 동기화 데이터 (\d+)\/(\d+)/);
-        if (m) { syncParts[m[1]] = r.ts; parts[m[1]] = strip(r.text); }
+        if (m) { partTs[m[1]] = r.ts; parts[m[1]] = strip(r.text); }
       }
       cursor = j.response_metadata && j.response_metadata.next_cursor;
       if (!cursor) break;
@@ -342,7 +362,7 @@ async function pullSync() {
       raw += parts[k];
     }
   }
-  try { mergeSync(JSON.parse(raw)); } catch { console.warn('동기화 데이터 해석 실패'); throw new Error('sync_unreadable'); }
+  return raw;
 }
 // ================= AI 현황 보고 (예약 작업이 '나에게 보내기' 대화방에 올린 최신 보고) =================
 const REPORT_HEAD = '📊 프로젝트 현황 보고';
