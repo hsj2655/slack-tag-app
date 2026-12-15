@@ -93,6 +93,7 @@
   <nav id="tabs">
     <button data-tab="proj" class="active">프로젝트<span class="badge" id="c-proj">0</span></button>
     <button data-tab="direct">요청<span class="badge" id="c-direct">0</span></button>
+    <button data-tab="group">그룹 태그<span class="badge" id="c-group">0</span></button>
     <button data-tab="cc">참조(cc)<span class="badge" id="c-cc">0</span></button>
     <button data-tab="todo">할 일<span class="badge" id="c-todo">0</span></button>
     <button data-tab="done">처리 완료<span class="badge" id="c-done">0</span></button>
@@ -116,9 +117,9 @@
     <div class="hint">컨펌 버튼을 누르면 달릴 슬랙 이모지 이름을 콜론 없이 입력하세요.</div>
     <label for="sDays">가져올 기간 (일)</label>
     <input id="sDays" type="number" min="1" max="90" inputmode="numeric">
-    <label for="sGroups">함께 볼 사용자 그룹 ID (선택)</label>
+    <label for="sGroups">추가로 볼 사용자 그룹 ID (선택)</label>
     <input id="sGroups" placeholder="예: S065L4HTF3L, S09TH0PNC84">
-    <div class="hint">내가 속한 @그룹 태그도 모아 보려면 그룹 ID를 쉼표로 입력하세요.</div>
+    <div class="hint">내가 속한 @그룹은 자동으로 찾아서 '그룹 태그' 탭에 모읍니다. 속하지 않은 그룹도 보고 싶을 때만 ID를 쉼표로 입력하세요.<br><span id="sGroupList"></span></div>
     <label for="sAuto">자동 새로고침 (분, 0이면 끔)</label>
     <input id="sAuto" type="number" min="0" max="120" inputmode="numeric">
     <label><input id="sNotify" type="checkbox" style="width:auto"> 새 요청이 오면 알림 띄우기 (앱이 열려 있을 때)</label>
@@ -352,7 +353,19 @@ function schedulePush() {
 // 같은 줄에서 내 태그(또는 내 그룹 태그) 앞에 cc 표시가 있으면 참조
 // 인식: cc, cc., cc:, CC., c.c, .cc, 참조
 const CC_RE = /(?:^|[^a-z0-9])\.?c\.?c(?![a-z0-9])|참조/i;
-const groupIds = () => (cfg.groups || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+// 내가 속한 사용자 그룹: usergroups.list 로 자동 확인 (usergroups:read 권한), 설정의 수동 입력과 합침
+let autoGroups = LS.get('autoGroups', { at: 0, list: [] }); // list: [{ id, handle, name }]
+const groupIds = () => [...new Set([...(cfg.groups || '').split(/[\s,]+/).map(s => s.trim()).filter(Boolean), ...autoGroups.list.map(g => g.id)])];
+async function loadGroups(force) {
+  if (!force && Date.now() - autoGroups.at < 6 * 3600000) return;
+  try {
+    const j = await slack('usergroups.list', { include_users: true });
+    autoGroups = { at: Date.now(), list: (j.usergroups || []).filter(g => (g.users || []).includes(me.id)).map(g => ({ id: g.id, handle: g.handle, name: g.name })) };
+    LS.set('autoGroups', autoGroups);
+  } catch (e) { if (e.message === 'missing_scope') toast('그룹 자동 찾기에는 usergroups:read 권한이 필요합니다. 슬랙 앱을 다시 설치해주세요.', 6000); }
+}
+const mentionsMe = t => (t || '').includes('<@' + me.id);
+const mentionsGroup = t => groupIds().some(g => (t || '').includes('<!subteam^' + g) || (t || '').includes('<@' + g));
 function isCC(text) {
   const toks = ['<@' + me.id]; groupIds().forEach(g => toks.push('<!subteam^' + g, '<@' + g));
   let found = false;
@@ -375,6 +388,9 @@ async function refresh(full = false) {
   try {
     const auth = await slack('auth.test');
     me = { id: auth.user_id, name: auth.user }; LS.set('me', me);
+    const before = groupIds().join();
+    await loadGroups(full);
+    if (groupIds().join() !== before && !full && LS.get('lastTs', 0)) { LS.set('lastTs', 0); loading = false; return await refresh(true); }
 
     try { await pullSync(); syncOk = true; } catch (e) { syncOk = false; console.warn('동기화 불러오기 실패', e); }
     try { await pullReport(); } catch (e) { console.warn('보고 불러오기 실패', e); }
@@ -387,6 +403,7 @@ async function refresh(full = false) {
     const after = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     const queries = ['<@' + me.id + '> after:' + after];
     groupIds().forEach(g => queries.push('<!subteam^' + g + '> after:' + after));
+    autoGroups.list.forEach(g => g.handle && queries.push('@' + g.handle + ' after:' + after));
 
     const seen = new Set(), fresh = [];
     for (const q of queries) {
@@ -397,6 +414,7 @@ async function refresh(full = false) {
         for (const x of (m.matches || [])) {
           if (!x.channel || !x.ts) continue;
           if (stopTs && parseFloat(x.ts) < stopTs) { reached = true; break; }
+          if (!q.startsWith('<@') && !mentionsMe(x.text) && !mentionsGroup(x.text)) continue; // 그룹 이름 검색에서 섞여 들어온 건 제외
           maxTs = Math.max(maxTs, parseFloat(x.ts));
           const key = x.channel.id + ':' + x.ts;
           if (seen.has(key) || x.user === me.id) continue;
@@ -417,7 +435,7 @@ async function refresh(full = false) {
     for (const k of Object.keys(items).filter(k => !items[k].text && !(st(k) && st(k).s === 'done')).slice(0, 30)) {
       try { const m = await fetchMessage(items[k].channel, items[k].ts); items[k].text = m.text || ''; if (!items[k].user) items[k].user = m.user || ''; } catch {}
     }
-    for (const k of Object.keys(items)) items[k].cc = isCC(items[k].text);
+    for (const k of Object.keys(items)) { items[k].cc = isCC(items[k].text); items[k].grp = !mentionsMe(items[k].text) && mentionsGroup(items[k].text); }
 
     // 슬랙에서 이미 리액션 단 건은 자동 처리완료
     for (const k of fresh.filter(k => !sync.state[k]).slice(0, 40)) {
@@ -530,13 +548,13 @@ function fmtTime(ts) {
     ? d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })
     : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
-function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return it.cc ? 'cc' : 'direct'; }
+function bucket(it) { const s = st(it.key); if (s && s.s === 'done') return 'done'; if (s && s.s === 'todo') return 'todo'; return it.grp ? 'group' : it.cc ? 'cc' : 'direct'; }
 const HOW = { confirm: '컨펌', read: '읽음', pass: '패스' };
 
 function render() {
   const projects = projList();
   const all = Object.values(items).sort((a, b) => parseFloat(b.ts) - parseFloat(a.ts));
-  const counts = { direct: 0, cc: 0, todo: 0, done: 0 };
+  const counts = { direct: 0, group: 0, cc: 0, todo: 0, done: 0 };
   all.forEach(it => counts[bucket(it)]++);
   for (const k in counts) $('#c-' + k).textContent = counts[k];
   $('#c-proj').textContent = projects.length;
@@ -556,7 +574,7 @@ function render() {
 
   if (!list.length) {
     $('#list').innerHTML = '<div class="empty">' + ({
-      direct: '처리할 요청이 없습니다 🎉', cc: '참조 알림이 없습니다', todo: '할 일이 없습니다', done: '처리한 항목이 없습니다',
+      direct: '처리할 요청이 없습니다 🎉', group: autoGroups.list.length || cfg.groups ? '그룹 태그 알림이 없습니다' : '속한 그룹을 아직 찾지 못했습니다. 슬랙 앱에 usergroups:read 권한을 추가하고 다시 설치해주세요.', cc: '참조 알림이 없습니다', todo: '할 일이 없습니다', done: '처리한 항목이 없습니다',
       proj: projects.length ? '이 프로젝트에 묶인 메시지가 없습니다.<br>다른 탭의 카드 아래 프로젝트 선택 상자에서 고르면 여기로 모입니다.' : '<b>+ 새 프로젝트</b>로 프로젝트를 먼저 만들어주세요.'
     }[tab]) + '</div>';
     return;
@@ -565,7 +583,7 @@ function render() {
   $('#list').innerHTML = list.map(it => {
     const s = st(it.key), b = bucket(it), pid = projOf(it.key);
     const pj = projects.find(p => p.id === pid);
-    let tags = it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
+    let tags = it.grp ? '<span class="tag proj">그룹</span>' + (it.cc ? ' <span class="tag cc">cc</span>' : '') : it.cc ? '<span class="tag cc">cc</span>' : '<span class="tag">요청</span>';
     if (b === 'todo') tags += ' <span class="tag todo">할 일</span>';
     if (pj && tab !== 'proj') tags += ' <span class="tag proj">' + esc(pj.name) + '</span>';
     if (b === 'done') tags += ' <span class="tag done">' + (HOW[s.how] || '완료') + (s.auto ? ' (슬랙에서)' : '') + '</span>';
@@ -670,6 +688,7 @@ $('#addYes').onclick = async () => {
       ts: ref.ts, user: uid, username: msg.username || (msg.bot_profile && msg.bot_profile.name) || '', text: msg.text || '',
       permalink: /^https:\/\/[a-z0-9-]+\.slack\.com\//.test(link) ? link.split('#')[0] : '', manual: true };
     items[key].cc = me ? isCC(items[key].text) : false;
+    items[key].grp = me ? !mentionsMe(items[key].text) && mentionsGroup(items[key].text) : false;
     const now = Date.now(), where = $('#addWhere').value;
     if (where === 'todo') sync.state[key] = { s: 'todo', at: now };
     else if (st(key)) sync.state[key] = { s: 'none', at: now };
@@ -685,7 +704,8 @@ $('#addYes').onclick = async () => {
 // ================= 설정 =================
 function openSettings() {
   $('#sToken').value = cfg.token; $('#sEmoji').value = cfg.emoji; $('#sDays').value = cfg.days;
-  $('#sGroups').value = cfg.groups; $('#sAuto').value = cfg.auto; $('#sNotify').checked = !!cfg.notify;
+  $('#sGroups').value = cfg.groups;
+  $('#sGroupList').textContent = autoGroups.list.length ? '자동으로 찾은 내 그룹: ' + autoGroups.list.map(g => '@' + (g.handle || g.name)).join(', ') : ''; $('#sAuto').value = cfg.auto; $('#sNotify').checked = !!cfg.notify;
   $('#settings').classList.add('show');
 }
 $('#btnSettings').onclick = openSettings;

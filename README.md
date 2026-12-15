@@ -21,6 +21,7 @@ oauth_config:
       - im:write
       - im:history
       - chat:write
+      - usergroups:read
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
@@ -31,7 +32,7 @@ settings:
 4. **User OAuth Token** (`xoxp-…`) 복사. 다른 사람과 공유하지 마세요.
 
 권한이 쓰이는 곳: 멘션 검색(search:read), 리액션 달기·확인(reactions), 이름 표시(users:read),
-PC·휴대폰 동기화 데이터를 내 '나에게 보내기' 대화방 메시지 1개에 저장(im:write, im:history, chat:write).
+내가 속한 그룹 찾기(usergroups:read), PC·휴대폰 동기화 데이터를 내 '나에게 보내기' 대화방 메시지 1개에 저장(im:write, im:history, chat:write).
 
 ## 2. 기기마다 설정
 
@@ -47,6 +48,7 @@ PC·휴대폰 동기화 데이터를 내 '나에게 보내기' 대화방 메시�
 |---|---|
 | 프로젝트 (첫 화면) | 직접 만든 프로젝트별로 묶은 메시지 + AI 현황 보고 (진행상황·블로커·내가 할 일) |
 | 요청 | 나를 직접 태그한 메시지 |
+| 그룹 태그 | 내가 속한 @그룹으로만 태그된 메시지 (그룹은 자동으로 찾음) |
 | 참조(cc) | 같은 줄에서 내 태그 앞에 cc, cc., CC., c.c, .cc, cc:, 참조 가 있는 메시지 |
 | 할 일 | 📌 할 일 로 옮긴 메시지 |
 | 처리 완료 | 컨펌·읽음·패스한 메시지 (처리 취소 가능) |
