@@ -22,8 +22,15 @@ oauth_config:
       - im:history
       - chat:write
       - usergroups:read
-  bot:
-    - im:history
+    bot:
+      - im:history
+features:
+  bot_user:
+    display_name: 태그 관리
+    always_online: false
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
 settings:
   org_deploy_enabled: false
   socket_mode_enabled: false
