@@ -54,9 +54,10 @@ function makeAccessVerifier({ team, aud, emails, log }) {
 }
 const cookieOf = (req, name) => { const m = (req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)')); return m ? m[1] : ''; };
 
-function startWeb({ port, webDir, user, log, access }) {
+function startWeb({ port, webDir, user, log, access, tailscaleUsers }) {
+  const tsUsers = (tailscaleUsers || []).map(x => x.toLowerCase());
   const verifyAccess = access.team && access.aud ? makeAccessVerifier({ ...access, log }) : null;
-  if (!verifyAccess) log('ℹ️ 클라우드플레어 로그인 설정(CF_ACCESS_TEAM, CF_ACCESS_AUD)이 없어 웹 앱은 이 맥 안에서만(localhost) 열립니다.');
+  if (!verifyAccess) log('ℹ️ 웹 앱은 이 맥 안에서, 그리고 Tailscale 사설망(tailscale serve)으로만 열립니다.' + (tsUsers.length ? ' 허용 계정: ' + tsUsers.join(', ') : ''));
   const send = (res, code, body, type, extra) => {
     res.writeHead(code, Object.assign({
       'Content-Type': type || 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
@@ -70,8 +71,12 @@ function startWeb({ port, webDir, user, log, access }) {
       if (verifyAccess) {
         const who = await verifyAccess(req.headers['cf-access-jwt-assertion'] || cookieOf(req, 'CF_Authorization')).catch(() => null);
         if (!who) return send(res, 403, '접근 권한이 없습니다.');
-      } else if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) {
-        return send(res, 403, '클라우드플레어 로그인 설정이 아직 없습니다. (.env 의 CF_ACCESS_TEAM, CF_ACCESS_AUD)');
+      } else if (req.headers['tailscale-user-login']) {
+        // Tailscale 사설망(tailscale serve)으로 들어온 요청: 내 기기·내 계정만 들어올 수 있음
+        const login = String(req.headers['tailscale-user-login']).toLowerCase();
+        if (tsUsers.length && !tsUsers.includes(login)) { log('⚠️ 허용되지 않은 Tailscale 계정의 접속을 막았습니다:', login); return send(res, 403, '접근 권한이 없습니다.'); }
+      } else if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['tailscale-funnel-request']) {
+        return send(res, 403, '로그인 관문(Tailscale 또는 클라우드플레어)을 거치지 않은 접속입니다.');
       }
       const url = new URL(req.url, 'http://localhost');
       // 2) 슬랙 대행

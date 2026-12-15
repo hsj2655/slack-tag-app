@@ -60,7 +60,12 @@
 - **본인 잠금**: 서버는 토큰 주인(나)과 우리 워크스페이스에서 온 버튼·입력만 처리합니다. 다른 요청은 로그에 남기고 무시합니다.
 - **OTP**: Claude 요청과 프로젝트 삭제는 휴대폰 OTP 앱의 6자리 코드를 한 번 더 묻습니다(맞으면 30분간 안 물음, 5번 틀리면 15분 잠금).
   등록: 맥미니 터미널에서 `cd ~/slack-tag-server && node index.js --otp-setup` → 나온 키를 Google OTP 앱의 "설정 키 입력"에 넣기 → 서버 재시작
-- **PC 웹 앱 = 맥미니 + 클라우드플레어 로그인**: 서버가 `http://localhost:8787`에 웹 앱을 띄우고 슬랙 호출을 대신 합니다. 슬랙 토큰은 브라우저에 남지 않습니다.
+- **웹 앱 = 맥미니 + Tailscale 사설망 (도메인 없이, 무료)**: 서버가 `http://localhost:8787`에 웹 앱을 띄우고 슬랙 호출을 대신 합니다. 토큰은 브라우저에 남지 않습니다.
+  1. 맥미니·휴대폰·PC에 Tailscale 앱 설치 → 같은 구글 계정으로 로그인 (구글 계정 2단계 인증 켜기)
+  2. 맥미니 터미널: `tailscale serve --bg 8787` (처음이면 HTTPS 사용을 켜라는 링크가 나옴 → 열어서 허용)
+  3. `.env`에 `TAILSCALE_USERS=내 구글 이메일` 넣고 서버 재시작
+  4. 휴대폰·PC 브라우저에서 `https://맥미니이름.xxxx.ts.net` 접속 → 홈 화면에 추가
+- **(대안) 웹 앱 = 맥미니 + 클라우드플레어 로그인** (내 도메인 필요): 서버가 `http://localhost:8787`에 웹 앱을 띄우고 슬랙 호출을 대신 합니다. 슬랙 토큰은 브라우저에 남지 않습니다.
   1. Cloudflare 대시보드 › Zero Trust › Networks › Tunnels › Create a tunnel(Cloudflared) → 이름 `slack-tag` → macOS 설치 명령을 맥미니 터미널에서 실행
   2. 같은 터널의 Public Hostname: 예) `tag.내도메인` → Service `HTTP` `localhost:8787`
   3. Zero Trust › Access › Applications › Add (Self-hosted) → 도메인 `tag.내도메인` → Policy: Allow, Include **Emails** = 내 이메일 → 로그인 방법은 One-time PIN 또는 Google
