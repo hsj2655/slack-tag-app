@@ -258,6 +258,8 @@ function salvageSync(texts) {
       if ('s' in v) put('state', m[1], v); else if ('p' in v) put('proj', m[1], v); else if ('name' in v) put('projects', m[1], v); else if ('channel' in v) put('keep', m[1], v);
     }
   }
+  // 복구 시점(epoch)도 건짐: 없으면 기기에 남은 예전 데이터가 다시 섞여 들어감
+  for (const t of texts) { const m = /"epoch":(\d{13})/.exec(t); if (m) out.epoch = Math.max(out.epoch || 0, +m[1]); }
   const clean = sanitizeSync(out);
   clean.salvaged = true;
   return clean;
@@ -279,11 +281,22 @@ function sanitizeSync(d) {
   }
   for (const [k, v] of Object.entries(d.proj || {})) {
     if (!KEY_RE.test(k) || !v || !okAt(v.at) || typeof v.p !== 'string' || (v.p && !PID_RE.test(v.p))) continue;
-    out.proj[k] = v;
+    out.proj[k] = { ...v };
   }
   for (const [k, v] of Object.entries(d.keep || {})) {
     if (!KEY_RE.test(k) || !v || v.channel !== k.split(':')[0] || v.ts !== k.split(':')[1]) continue;
     out.keep[k] = v;
+  }
+  // 같은 이름의 프로젝트가 여러 개면(깨진 데이터에서 id만 다르게 복제된 것) 하나로 합치고, 묶인 메시지도 그쪽으로 옮김
+  const refs = {}; for (const v of Object.values(out.proj)) if (v.p) refs[v.p] = (refs[v.p] || 0) + 1;
+  const groups = {}; for (const [id, v] of Object.entries(out.projects)) (groups[v.name.trim()] = groups[v.name.trim()] || []).push(id);
+  for (const ids of Object.values(groups)) {
+    if (ids.length < 2) continue;
+    ids.sort((a, b) => (refs[b] || 0) - (refs[a] || 0) || out.projects[a].at - out.projects[b].at);
+    const keep = ids[0], latest = ids.reduce((x, y) => out.projects[y].at > out.projects[x].at ? y : x);
+    out.projects[keep] = { ...out.projects[latest] };
+    for (const id of ids.slice(1)) delete out.projects[id];
+    for (const v of Object.values(out.proj)) if (v.p && ids.includes(v.p)) v.p = keep;
   }
   if (typeof d.epoch === 'number') out.epoch = d.epoch; // 복구 시점: 이보다 오래된 기기 데이터는 합치지 않고 버림
   return out;
