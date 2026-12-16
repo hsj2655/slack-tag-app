@@ -316,7 +316,16 @@ async function selfChannel() {
 const SYNC_PART = 3000;
 const PART_HEAD = '🗂 동기화 데이터 ';
 let syncParts = {}; // 조각 번호 -> 댓글 ts
+// 맥미니 서버 모드: 앱 데이터는 맥미니 파일에만 저장 (슬랙에 저장하지 않음)
+async function syncApi(data) {
+  const r = await fetch('api/stm.sync', { method: 'POST', body: JSON.stringify(data ? { data } : {}), credentials: 'same-origin', headers: { 'X-STM': '1', 'Content-Type': 'application/json' } });
+  if (r.status === 401 || r.status === 403 || r.redirected) throw new Error('access_denied');
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error || 'sync_unreadable');
+  return j.data;
+}
 async function pullSync() {
+  if (PROXY) { mergeSync(await syncApi()); return; }
   const channel = await selfChannel();
   let msg = null;
   if (syncMsg && syncMsg.ts) {
@@ -626,6 +635,7 @@ function compactSync() {
 async function pushSync() {
   Object.assign(sync, sanitizeSync(sync)); // 깨진 항목은 저장하지 않음
   compactSync();
+  if (PROXY) { mergeSync(await syncApi(sync)); Object.assign(sync, sanitizeSync(sync)); return; }
   let body = JSON.stringify(sync);
   if (body.length > SYNC_MAX) {
     // 그래도 길면 가장 오래된 메시지의 처리 기록부터 정리 (이 기기 목록에서도 함께 지움)

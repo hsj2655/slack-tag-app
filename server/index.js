@@ -163,7 +163,7 @@ const PART_HEAD = '🗂 동기화 데이터 ';
 let syncParts = {};
 let repairPending = false;
 const stripPart = t => decodeEnt(t).replace(/^[^\n]*\n?/, '').replace(/^\s*```/, '').replace(/```\s*$/, '');
-async function pullSync() {
+async function pullSyncSlack() {
   const { syncMsg, reportMsg } = await readSelfDm();
   report = parseReport(reportMsg);
   syncMsgTs = syncMsg ? syncMsg.ts : null;
@@ -302,7 +302,7 @@ function sanitizeSync(d) {
   return out;
 }
 // 처리 기록 정리: 수집 기간 + 3일보다 오래된 메시지의 완료·패스 기록은 지움 (프로젝트·할 일은 유지)
-const SYNC_MAX = 60000; // 조각으로 나눠 저장하지만 너무 커지지 않게 상한을 둠
+const SYNC_MAX = (process.env.SYNC_STORE || 'local') === 'slack' ? 60000 : 5000000; // 조각으로 나눠 저장하지만 너무 커지지 않게 상한을 둠
 const msgTsOf = k => parseFloat(String(k).split(':')[1]) || 0;
 function compactSync(sync) {
   Object.assign(sync, sanitizeSync(sync)); // 깨진 항목은 저장하지 않음
@@ -324,7 +324,7 @@ function compactSync(sync) {
   }
   return body;
 }
-async function pushSync(sync) {
+async function pushSyncSlack(sync) {
   const body = compactSync(sync);
   const chunks = chunkSync(body);
   const n = chunks.length;
@@ -351,6 +351,49 @@ async function pushSync(sync) {
   }
   // 남는 옛 조각은 지움
   for (const k of Object.keys(syncParts)) if (+k > n) { for (const ts of syncParts[k]) await user.chat.delete({ channel: selfDm, ts }).catch(() => {}); delete syncParts[k]; }
+}
+// ================= 데이터 저장소: 맥미니 파일 (기본) =================
+// 예전에는 슬랙 '나에게 보내기' 대화방 메시지에 조각내 저장했지만, 이제 휴대폰·PC 모두 맥미니 웹 앱으로 보므로
+// 데이터는 이 맥의 data/sync.json 한 곳에만 둠. (SYNC_STORE=slack 이면 예전 방식)
+// 처음 켤 때 파일이 없으면 슬랙에 있던 데이터를 한 번 읽어 와서 파일로 옮김. 슬랙 메시지는 건드리지 않음.
+const STORE_SLACK = (process.env.SYNC_STORE || 'local') === 'slack';
+const SYNC_FILE = path.join(cfg.dataDir, 'sync.json');
+const SYNC_BACKUP_DIR = path.join(cfg.dataDir, 'sync-backups');
+function writeSyncFile(sync) {
+  const body = JSON.stringify(sync);
+  fs.writeFileSync(SYNC_FILE + '.tmp', body, { mode: 0o600 }); fs.renameSync(SYNC_FILE + '.tmp', SYNC_FILE);
+  // 하루 한 번 백업본을 남기고 60일 지난 것은 지움
+  try {
+    fs.mkdirSync(SYNC_BACKUP_DIR, { recursive: true });
+    const d = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+    const bf = path.join(SYNC_BACKUP_DIR, 'sync-' + d + '.json');
+    if (!fs.existsSync(bf)) fs.writeFileSync(bf, body, { mode: 0o600 });
+    const old = fs.readdirSync(SYNC_BACKUP_DIR).filter(x => /^sync-\d{4}-\d{2}-\d{2}\.json$/.test(x)).sort();
+    for (const x of old.slice(0, Math.max(0, old.length - 60))) fs.unlinkSync(path.join(SYNC_BACKUP_DIR, x));
+  } catch (e) { log('백업 저장 실패:', e.message); }
+}
+async function pullSync() {
+  if (STORE_SLACK) return pullSyncSlack();
+  try { const { reportMsg } = await readSelfDm(); report = parseReport(reportMsg); } catch {}
+  if (!fs.existsSync(SYNC_FILE)) {
+    const s = await pullSyncSlack();
+    if (!s) return null;
+    const clean = sanitizeSync(s); compactSync(clean); writeSyncFile(clean);
+    log('슬랙에 있던 데이터를 맥미니 파일로 옮겼습니다: 처리 기록 ' + Object.keys(clean.state).length + '건, 프로젝트 ' + Object.values(clean.projects).filter(v => !v.del).length + '개');
+  }
+  try { return Object.assign({ state: {}, proj: {}, projects: {}, keep: {} }, sanitizeSync(JSON.parse(fs.readFileSync(SYNC_FILE, 'utf8')))); }
+  catch (e) { log('데이터 파일을 읽지 못했습니다:', e.message); return null; }
+}
+async function pushSync(sync) {
+  if (STORE_SLACK) return pushSyncSlack(sync);
+  compactSync(sync);
+  writeSyncFile(sync);
+}
+// 웹 앱에서 온 데이터를 합침 (항목별로 더 최근 것, 복구 시점 이전 기기 데이터는 버림)
+function mergeInto(s, inc) {
+  if (!inc || (inc.epoch || 0) < (s.epoch || 0)) return;
+  inc = sanitizeSync(inc);
+  for (const f of ['state', 'proj', 'projects', 'keep']) for (const [k, v] of Object.entries(inc[f])) if (!s[f][k] || (v.at || 0) > (s[f][k].at || 0)) s[f][k] = v;
 }
 // 동기화 데이터를 읽고 → 고치고 → 저장 (읽기 실패 시 덮어쓰지 않음)
 let syncLock = Promise.resolve();
@@ -938,7 +981,9 @@ async function main() {
   if (ri > 0) { await restoreFrom(process.argv[ri + 1]); process.exit(0); }
   await app.start();
   if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
-  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots, hideBots: cfg.hideBots });
+  if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots, hideBots: cfg.hideBots,
+    syncApi: { get: () => syncLock.then(() => pullSync()), put: inc => editSync(s => mergeInto(s, inc)) } });
+  log(STORE_SLACK ? '데이터 저장: 슬랙 (예전 방식)' : '데이터 저장: 이 맥미니 ' + SYNC_FILE);
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);

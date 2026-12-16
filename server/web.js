@@ -54,7 +54,7 @@ function makeAccessVerifier({ team, aud, emails, log }) {
 }
 const cookieOf = (req, name) => { const m = (req.headers.cookie || '').match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)')); return m ? m[1] : ''; };
 
-function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBots, hideBots }) {
+function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBots, hideBots, syncApi }) {
   const clean = v => JSON.stringify(String(v || '').replace(/[^\w.,@\s-]/g, ''));
   const botsJs = clean(separateBots), hideJs = clean(hideBots);
   const tsUsers = (tailscaleUsers || []).map(x => x.toLowerCase());
@@ -85,6 +85,16 @@ function startWeb({ port, webDir, user, log, access, tailscaleUsers, separateBot
       if (url.pathname.startsWith('/api/')) {
         const method = url.pathname.slice(5);
         if (req.method !== 'POST' || req.headers['x-stm'] !== '1') return send(res, 400, 'bad request');
+        // 앱 데이터: 맥미니 파일에서 읽고, 보내온 데이터는 합쳐서 저장
+        if (method === 'stm.sync' && syncApi) {
+          let raw = '';
+          for await (const c of req) { raw += c; if (raw.length > 8000000) return send(res, 413, 'too large'); }
+          let inc = null; try { inc = raw ? JSON.parse(raw).data : null; } catch { return send(res, 400, 'bad json'); }
+          let out;
+          try { const data = inc ? await syncApi.put(inc) : await syncApi.get(); out = data ? { ok: true, data } : { ok: false, error: 'sync_unreadable' }; }
+          catch (e) { out = { ok: false, error: e.message || 'error' }; }
+          return send(res, 200, JSON.stringify(out), 'application/json; charset=utf-8');
+        }
         if (!ALLOWED.has(method)) return send(res, 404, JSON.stringify({ ok: false, error: 'method_not_allowed' }), 'application/json');
         let raw = '';
         for await (const c of req) { raw += c; if (raw.length > 200000) return send(res, 413, 'too large'); }
