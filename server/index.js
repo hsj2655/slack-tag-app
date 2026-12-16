@@ -208,12 +208,12 @@ function assembleSync(head, mainBody, replies) {
     if (!m) continue;
     (cand[m[1]] = cand[m[1]] || []).push({ ts: r.ts, ver: m[3] || '', body: r.body });
   }
-  if (n === 1) return JSON.parse(mainBody);
+  if (n === 1) return sanitizeSync(JSON.parse(mainBody));
   if (ver) {
     let raw = mainBody;
     let ok = true;
     for (let k = 2; k <= n; k++) { const c = (cand[k] || []).filter(x => x.ver === ver).pop(); if (!c) { ok = false; break; } raw += c.body; }
-    if (ok) { try { return JSON.parse(raw); } catch {} }
+    if (ok) { try { return sanitizeSync(JSON.parse(raw)); } catch {} }
     // 저장 도중 끊겨 표시가 안 맞으면 아래 방식으로 최대한 읽음
   }
   // 예전 형식: 같은 번호 조각이 여러 개면 맞는 조합을 찾음 (최신 조각 우선)
@@ -221,19 +221,19 @@ function assembleSync(head, mainBody, replies) {
   for (let k = 2; k <= n; k++) {
     const seen = new Set(), l = [];
     for (const c of (cand[k] || []).slice().reverse()) if (!seen.has(c.body)) { seen.add(c.body); l.push(c); }
-    if (!l.length) return salvageSync([mainBody + Object.values(cand).map(x => x[x.length - 1].body).join('')]); // 조각이 빠졌으면 읽을 수 있는 항목만
+    if (!l.length) return salvageSync([mainBody, ...Object.values(cand).flat().map(x => x.body)]); // 조각이 빠졌으면 읽을 수 있는 항목만
     lists.push(l);
   }
   let total = 1; for (const l of lists) total *= l.length;
   if (total <= 5000) {
     const idx = lists.map(() => 0);
     for (let t = 0; t < total; t++) {
-      try { return JSON.parse(mainBody + lists.map((l, i) => l[idx[i]].body).join('')); } catch {}
+      try { return sanitizeSync(JSON.parse(mainBody + lists.map((l, i) => l[idx[i]].body).join(''))); } catch {}
       for (let i = lists.length - 1; i >= 0; i--) { if (++idx[i] < lists[i].length) break; idx[i] = 0; }
     }
   }
   // 그래도 안 되면 읽을 수 있는 항목만 건져냄
-  return salvageSync([mainBody + lists.map(l => l[0].body).join(''), mainBody + lists.map(l => l[l.length - 1].body).join('')]);
+  return salvageSync([mainBody, ...lists.flat().map(x => x.body)]);
 }
 // 슬랙은 & < > 를 늘려 저장하므로 늘어난 길이 기준으로 2,800자씩 자름 (한도 약 4,000자)
 function chunkSync(body) {
@@ -247,22 +247,52 @@ function chunkSync(body) {
   return out;
 }
 function salvageSync(texts) {
+  // 조각마다 따로 훑어서, 한 조각 안에 온전히 들어 있는 항목만 건짐 (조각 경계에서 이어 붙인 가짜 항목 방지)
   const out = { state: {}, proj: {}, projects: {}, keep: {} };
   const put = (f, k, v) => { if (!out[f][k] || (v.at || 0) > (out[f][k].at || 0)) out[f][k] = v; };
   for (const t of texts) {
     const re = /"([^"{}]{1,80})":(\{[^{}]*\})/g; let m;
     while ((m = re.exec(t))) {
+      if (m.index > 0 && !/[{,]$/.test(t.slice(0, m.index))) continue; // 항목 시작 자리가 아니면 버림
       let v; try { v = JSON.parse(m[2]); } catch { continue; }
       if ('s' in v) put('state', m[1], v); else if ('p' in v) put('proj', m[1], v); else if ('name' in v) put('projects', m[1], v); else if ('channel' in v) put('keep', m[1], v);
     }
   }
-  out.salvaged = true;
+  const clean = sanitizeSync(out);
+  clean.salvaged = true;
+  return clean;
+}
+// 형식에 맞지 않는 항목(깨진 키·값, 말이 안 되는 시각)은 버림
+const KEY_RE = /^[CDG][A-Z0-9]{6,}:\d{9,11}\.\d{6}$/, PID_RE = /^p[a-z0-9]{8,12}$/;
+function sanitizeSync(d) {
+  const out = { state: {}, proj: {}, projects: {}, keep: {} };
+  if (!d) return out;
+  const maxAt = Date.now() + 86400000, okAt = a => typeof a === 'number' && a > 1.6e12 && a < maxAt;
+  for (const [k, v] of Object.entries(d.state || {})) {
+    if (!KEY_RE.test(k) || !v || !okAt(v.at) || !['done', 'todo', 'none'].includes(v.s)) continue;
+    if (v.s === 'done' && !['confirm', 'read', 'pass', 'emoji'].includes(v.how)) continue;
+    out.state[k] = v;
+  }
+  for (const [id, v] of Object.entries(d.projects || {})) {
+    if (!PID_RE.test(id) || !v || !okAt(v.at) || typeof v.name !== 'string' || !v.name.trim() || v.name.length > 80) continue;
+    out.projects[id] = v;
+  }
+  for (const [k, v] of Object.entries(d.proj || {})) {
+    if (!KEY_RE.test(k) || !v || !okAt(v.at) || typeof v.p !== 'string' || (v.p && !PID_RE.test(v.p))) continue;
+    out.proj[k] = v;
+  }
+  for (const [k, v] of Object.entries(d.keep || {})) {
+    if (!KEY_RE.test(k) || !v || v.channel !== k.split(':')[0] || v.ts !== k.split(':')[1]) continue;
+    out.keep[k] = v;
+  }
+  if (typeof d.epoch === 'number') out.epoch = d.epoch; // 복구 시점: 이보다 오래된 기기 데이터는 합치지 않고 버림
   return out;
 }
 // 처리 기록 정리: 수집 기간 + 3일보다 오래된 메시지의 완료·패스 기록은 지움 (프로젝트·할 일은 유지)
 const SYNC_MAX = 60000; // 조각으로 나눠 저장하지만 너무 커지지 않게 상한을 둠
 const msgTsOf = k => parseFloat(String(k).split(':')[1]) || 0;
 function compactSync(sync) {
+  Object.assign(sync, sanitizeSync(sync)); // 깨진 항목은 저장하지 않음
   const cutMsg = Date.now() / 1000 - (Math.max(cfg.days, 14) + 3) * 86400, cut = Date.now() - 30 * 86400000;
   const inProj = k => sync.proj[k] && sync.proj[k].p;
   for (const [k, v] of Object.entries(sync.state)) {
@@ -851,12 +881,48 @@ async function poll() {
 }
 
 // ================= 시작 =================
+// 동기화 데이터 복구: node index.js --restore 복구파일.json
+//  복구파일: { projects: {id:{name,at}}, proj: {메시지키:{p,at}}, keep?: {...} }
+//  처리 기록(state)은 장기 보관 파일(archive)에서 다시 만들고, 복구 시점(epoch)을 새로 찍어 기기들의 깨진 기록이 다시 섞이지 않게 함
+async function restoreFrom(file) {
+  const plan = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const cur = (await pullSync()) || { state: {}, proj: {}, projects: {}, keep: {} };
+  const st2 = {}, projByName = {};
+  const projects = sanitizeSync({ projects: plan.projects || {} }).projects;
+  for (const [id, v] of Object.entries(projects)) projByName[v.name] = id;
+  const projFromArchive = {};
+  let files = []; try { files = fs.readdirSync(ARCHIVE_DIR).filter(f => f.endsWith('.jsonl')).sort(); } catch {}
+  for (const f of files) for (const line of fs.readFileSync(path.join(ARCHIVE_DIR, f), 'utf8').split('\n')) {
+    let r; try { r = JSON.parse(line); } catch { continue; }
+    if (!r || !KEY_RE.test(r.key || '')) continue;
+    const at = Date.parse(r.처리시각); if (!at) continue;
+    const t = String(r.상태 || ''); let v = null;
+    if (t.startsWith('컨펌')) v = { s: 'done', how: 'confirm' }; else if (t.startsWith('읽음')) v = { s: 'done', how: 'read' };
+    else if (t.startsWith('패스')) v = { s: 'done', how: 'pass', ...(t.includes('다른 사람') ? { why: 'answered' } : {}) };
+    else if (t.startsWith('이모지')) v = { s: 'done', how: 'emoji', ...(r.이모지 ? { emo: r.이모지 } : {}) };
+    else if (t.startsWith('할 일')) v = { s: 'todo' }; else if (t.startsWith('처리 취소')) v = { s: 'none' };
+    if (!v) continue;
+    if (r.슬랙에서) v.auto = true;
+    v.at = at;
+    if (!st2[r.key] || st2[r.key].at <= at) st2[r.key] = v;
+    if (r.프로젝트 && projByName[r.프로젝트] && !(projFromArchive[r.key] && projFromArchive[r.key].at > at)) projFromArchive[r.key] = { p: projByName[r.프로젝트], at };
+  }
+  const merged = { state: {}, proj: {}, projects, keep: {} };
+  for (const src of [cur.state, st2]) for (const [k, v] of Object.entries(src)) if (!merged.state[k] || (v.at || 0) >= (merged.state[k].at || 0)) merged.state[k] = v;
+  for (const src of [cur.proj, projFromArchive, sanitizeSync({ proj: plan.proj || {} }).proj]) for (const [k, v] of Object.entries(src)) if (!v.p || projects[v.p]) merged.proj[k] = v;
+  merged.keep = { ...cur.keep, ...sanitizeSync({ keep: plan.keep || {} }).keep };
+  merged.epoch = Date.now();
+  await pushSync(merged);
+  log('복구 완료: 처리 기록 ' + Object.keys(merged.state).length + '건 (보관 파일 ' + Object.keys(st2).length + '건 반영), 프로젝트 ' + Object.keys(projects).length + '개, 프로젝트 메시지 ' + Object.values(merged.proj).filter(v => v.p).length + '건');
+}
 async function main() {
   const a = await user.auth.test();
   me = { id: a.user_id, team: a.team_id };
   const b = await app.client.auth.test();
   botUserId = b.user_id;
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
+  const ri = process.argv.indexOf('--restore');
+  if (ri > 0) { await restoreFrom(process.argv[ri + 1]); process.exit(0); }
   await app.start();
   if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
   if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots, hideBots: cfg.hideBots });
@@ -865,4 +931,4 @@ async function main() {
   setInterval(poll, cfg.poll * 1000);
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
-module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, autoPassAnswered, setSelfDm: d => { selfDm = d; } } };
+module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, autoPassAnswered, restoreFrom, setSelfDm: d => { selfDm = d; } } };
