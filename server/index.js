@@ -12,6 +12,7 @@ const { App, LogLevel } = require('@slack/bolt');
 const { WebClient } = require('@slack/web-api');
 const otp = require('./otp');
 const { startWeb } = require('./web');
+const { makeReport, startReportSchedule } = require('./report');
 
 // ================= 설정 =================
 loadDotEnv(path.join(__dirname, '.env'));
@@ -51,6 +52,8 @@ const cfg = {
   separateBots: process.env.SEPARATE_BOTS || '',
   hideBots: process.env.HIDE_BOTS || '',
   autoPassAnswered: process.env.AUTO_PASS_ANSWERED !== 'false', // 그룹 태그에 다른 사람이 답하면 자동 패스
+  reportTimes: process.env.REPORT_TIMES === undefined ? '10:42,16:42' : process.env.REPORT_TIMES, // 평일 현황 보고 시각(KST), 비우면 끔
+  claudeBin: (process.env.CLAUDE_BIN || '').trim(),
   tailscaleUsers: (process.env.TAILSCALE_USERS || '').split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean),
 };
 const missing = [];
@@ -979,6 +982,9 @@ async function main() {
   botDm = (await app.client.conversations.open({ users: me.id })).channel.id;
   const ri = process.argv.indexOf('--restore');
   if (ri > 0) { await restoreFrom(process.argv[ri + 1]); process.exit(0); }
+  const reportCtx = { user, me, log, nameOf, pullSync: () => syncLock.then(() => pullSync()), claudeBin: cfg.claudeBin,
+    selfDm: async () => selfDm || (selfDm = (await user.conversations.open({ users: me.id })).channel.id) };
+  if (process.argv.includes('--report')) { await makeReport(reportCtx); process.exit(0); } // 지금 바로 한 번 보고
   await app.start();
   if (!cfg.otpSecret) log('ℹ️ OTP가 아직 없습니다. Claude 요청·프로젝트 삭제를 OTP로 지키려면 한 번 실행: node index.js --otp-setup');
   if (cfg.webPort) startWeb({ port: cfg.webPort, webDir: cfg.webDir, user, log, access: cfg.access, tailscaleUsers: cfg.tailscaleUsers, separateBots: cfg.separateBots, hideBots: cfg.hideBots,
@@ -987,6 +993,7 @@ async function main() {
   log('슬랙에 연결했습니다. ' + cfg.poll + '초마다 새 태그를 확인합니다.');
   await poll();
   setInterval(poll, cfg.poll * 1000);
+  startReportSchedule(reportCtx, { times: cfg.reportTimes, stateFile: path.join(cfg.dataDir, 'report-runs.json') });
 }
 if (require.main === module) main().catch(e => { console.error('[시작 실패]', slackErr(e)); process.exit(1); });
 module.exports = { _test: { otpCheck, otpBlocks, otpState, cfg, app, compactSync, poll, local, setFirst: () => { firstPoll = false; }, setMe: (m, g) => { me = m; groups = g || []; }, isCC, kindOf, homeView, cardBlocks, items, setReport: r => { report = r; }, archiveSync, pullSync, pushSync, autoPassAnswered, restoreFrom, setSelfDm: d => { selfDm = d; } } };
